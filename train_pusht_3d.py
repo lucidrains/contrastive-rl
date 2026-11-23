@@ -15,6 +15,7 @@
 #   "sapien==3.0.3",
 #   "torch",
 #   "torch-einops-utils>=0.2.0",
+#   "x-jepa>=0.2.7",
 #   "x-mlps-pytorch>=0.6.1",
 #   "x-ppo>=0.1.0",
 # ]
@@ -65,7 +66,9 @@ from train_ppo_with_crl_distance_rewards import (
     ResidualBetaActor,
     ResidualEncoder,
     VecEnv,
+    anneal_weight,
     append_jsonl,
+    make_novelty_reward,
     save_json
 )
 from env_ssl_wrapper import SGSSampler, SuccessGuidedSamplingWrapper
@@ -953,6 +956,13 @@ def main(
     value_epochs: int = 6,
     value_minibatch_size: int = 256,
     env_reward_weight: float = 0.5,
+    use_novelty: bool = True,
+    novelty_weight_start: float = 0.5,
+    novelty_weight_end: float = 0.,
+    novelty_anneal_updates: int = 4_000,
+    novelty_schedule: str = 'cosine',
+    novelty_stride: int = 4,
+    novelty_max_window: int | None = None,
     success_bonus: float = 1.,
     self_goal_cos_weight: float = 0.15,
     num_easy: int = NUM_EASY,
@@ -1066,6 +1076,10 @@ def main(
     goal_encoder = ResidualEncoder(DIM_GOAL, critic_hidden, critic_depth, critic_embed_dim, residual_every = critic_residual_every).to(device)
     value = ResidualEncoder(DIM_STATE + DIM_GOAL, value_hidden, value_depth, value_num_bins, residual_every = value_residual_every).to(device)
     env_value = ResidualEncoder(DIM_STATE + DIM_GOAL, value_hidden, value_depth, value_num_bins, residual_every = value_residual_every).to(device)
+    # 7d physical pose [tee_xy(2), sin(yaw), cos(yaw), ee_pos(3)] avoids arm-kinematic redundancy and keeps B >> 2d for LOO
+    novelty_state_fn = lambda states: torch.cat((states[..., :4], states[..., 23:26]), dim = -1)
+    novelty_value = ResidualEncoder(DIM_STATE + DIM_GOAL, value_hidden, value_depth, 1, residual_every = value_residual_every).to(device) if use_novelty else None
+    novelty_reward = make_novelty_reward(7, stride = novelty_stride, max_window = novelty_max_window, seed = seed) if use_novelty else None
 
     contrastive_learn = ContrastiveLearning(
         use_euclidean = True, l2norm_embed = True, learned_temp = False,
@@ -1077,6 +1091,9 @@ def main(
     trainer = DistanceRewardPPO(
         actor, critic_wrapper,
         value = value, env_value = env_value,
+        novelty_value = novelty_value, novelty_reward = novelty_reward,
+        novelty_reward_weight = novelty_weight_start if use_novelty else 0.,
+        novelty_state_fn = novelty_state_fn,
         value_num_bins = value_num_bins, env_value_max_return = float(max(success_bonus, 1.)),
         separate_env_rewards = True, env_reward_weight = env_reward_weight, mask_done_advantages = False,
         use_hpo = True, action_type = 'continuous',
@@ -1093,8 +1110,25 @@ def main(
         device = device
     )
 
-    ckpt_modules = (('actor', actor), ('critic', critic_wrapper), ('value', value), ('env-value', env_value))
-    ckpt_opts = (('actor_opt', trainer.actor_opt), ('critic_opt', trainer.critic_opt), ('value_opt', trainer.value_opt), ('env_value_opt', trainer.env_value_opt))
+    ckpt_modules = [
+        (name, mod) for name, mod in (
+            ('actor', actor),
+            ('critic', critic_wrapper),
+            ('value', value),
+            ('env-value', env_value),
+            ('novelty-value', novelty_value),
+            ('novelty-reward', novelty_reward)
+        ) if exists(mod)
+    ]
+    ckpt_opts = [
+        (name, opt) for name, opt in (
+            ('actor_opt', trainer.actor_opt),
+            ('critic_opt', trainer.critic_opt),
+            ('value_opt', trainer.value_opt),
+            ('env_value_opt', trainer.env_value_opt),
+            ('novelty_value_opt', trainer.novelty_value_opt)
+        ) if exists(opt)
+    ]
 
     def save_bundle(tag, upd, k_st, b_score, b_native_g):
         for name, mod in ckpt_modules:
@@ -1118,7 +1152,8 @@ def main(
 
     if exists(resume_tag):
         for name, mod in ckpt_modules:
-            mod.load_state_dict(torch.load(f'{checkpoint_folder}/{name}-{resume_tag}.pt', map_location = device))
+            if (mod_path := Path(f'{checkpoint_folder}/{name}-{resume_tag}.pt')).exists():
+                mod.load_state_dict(torch.load(mod_path, map_location = device))
 
         if (sampler_path := Path(f'{checkpoint_folder}/sampler-{resume_tag}.pt')).exists():
             s_state = torch.load(sampler_path, map_location = 'cpu')
@@ -1198,11 +1233,14 @@ def main(
         for g_vec in flat_next_goals[np.random.choice(len(flat_next_goals), size = min(goal_buffer_batch, len(flat_next_goals)), replace = False)]:
             goal_buffer.append(g_vec.copy())
 
+        novelty_weight = anneal_weight(max(update - 1, 0), novelty_weight_start, novelty_weight_end, novelty_anneal_updates, schedule = novelty_schedule) if use_novelty else 0.
+
         metrics = trainer.update(
             states = states, goals = goals, actions = actions, old_log_probs = log_probs,
             dones = terminateds | truncateds, next_states = next_states,
             terminated = terminateds, truncated = truncateds, success = terminateds,
-            base_rewards = np.clip(env_rewards, 0., 1.), env_reward_weight = env_reward_weight
+            base_rewards = np.clip(env_rewards, 0., 1.), env_reward_weight = env_reward_weight,
+            novelty_reward_weight = novelty_weight
         )
 
         k_star = compute_frontier_k(sampler.success_rates, sampler.counts, ladder_size = ladder_size)
@@ -1274,9 +1312,10 @@ def main(
                         shutil.copy(Path(src).with_suffix('.gif'), Path(artifact_folder) / f'{name}.gif')
 
         elif divisible_by(update, log_every):
+            novelty_log = f" | nov {metrics['novelty_reward_mean']:+.4f} (epx {metrics['novelty_epiplexity']:.2f}, w {metrics['novelty_reward_weight']:.2f})" if use_novelty else ''
             print(
                 f"upd {update:4d} | steps {row['env_steps']:7d} | critic {metrics['critic_loss']:6.3f} | "
-                f"dist {metrics['distance_mean']:5.2f} | crl {metrics['crl_reward_mean']:+.4f} | "
+                f"dist {metrics['distance_mean']:5.2f} | crl {metrics['crl_reward_mean']:+.4f}{novelty_log} | "
                 f"v_loss {metrics['value_loss']:5.3f}/{metrics['env_value_loss']:5.3f} | "
                 f"k* {k_star:3d}/{len(configs)-1} | train {train_succ:4.1%} | t {elapsed:5.1f}s",
                 flush = True

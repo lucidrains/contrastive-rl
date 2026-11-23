@@ -14,6 +14,7 @@
 #   "numpy",
 #   "torch",
 #   "torch-einops-utils>=0.2.0",
+#   "x-jepa>=0.2.7",
 #   "x-mlps-pytorch>=0.6.1",
 #   "x-ppo>=0.1.0",
 # ]
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import math
 from pathlib import Path
 from typing import Callable
 
@@ -53,6 +55,7 @@ from hl_gauss_pytorch import HLGaussLoss
 from env_ssl_wrapper import evaluate_actor, record_actor_video
 from x_mlps_pytorch import MLP
 from x_mlps_pytorch.residual_normed_mlp import ResidualNormedMLP
+from x_jepa import LearnableNovelty, LearnableNoveltyReward
 from x_ppo import calc_gae, combine_grouped_advantages, hpo_actor_loss, ppo_actor_loss
 from mean_conc_beta import Beta
 
@@ -78,6 +81,50 @@ def l2norm(t):
 
 def mlp(dim_in, dim, dim_out, depth = 2):
     return MLP(dim_in, *((dim,) * depth), dim_out, activation = nn.SiLU())
+
+def clamp_unit(val):
+    return min(max(float(val), 0.), 1.)
+
+def anneal_weight(step, start, end, total_steps, schedule = 'cosine'):
+    assert schedule in ('cosine', 'linear')
+
+    if total_steps <= 0:
+        return float(end)
+
+    progress = clamp_unit(step / total_steps)
+    alpha = 0.5 * (1. - math.cos(math.pi * progress)) if schedule == 'cosine' else progress
+    return float(start + (end - start) * alpha)
+
+def make_novelty_reward(
+    dim_data,
+    *,
+    horizon = 1,
+    stride = 4,
+    max_window: int | None = None,
+    scale = 10.,
+    target_scale = 0.1,
+    eta = 10.,
+    use_loo = True,
+    seed = 0,
+    **novelty_kwargs
+):
+    with torch.random.fork_rng():
+        torch.manual_seed(seed + 101)
+        novelty = LearnableNovelty(
+            dim_data = dim_data,
+            target_scale = target_scale,
+            eta = eta,
+            use_loo = use_loo,
+            **novelty_kwargs
+        )
+
+    return LearnableNoveltyReward(
+        novelty,
+        horizon = horizon,
+        scale = scale,
+        stride = stride,
+        max_window = max_window
+    )
 
 def broadcast_goal(state, goal):
     if state.ndim == 1:
@@ -787,6 +834,10 @@ class DistanceRewardPPO(Module):
         reward_scale = 1.,
         value: Module | None = None,
         env_value: Module | None = None,
+        novelty_value: Module | None = None,
+        novelty_reward: LearnableNoveltyReward | None = None,
+        novelty_reward_weight = 0.,
+        novelty_state_fn: Callable | None = None,
         value_num_bins: int | None = None,
         env_value_max_return = 1.,
         add_env_rewards = False,
@@ -811,10 +862,17 @@ class DistanceRewardPPO(Module):
         if separate_env_rewards:
             assert exists(value) and exists(env_value), 'separate_env_rewards needs a value net for both the crl and environment reward streams'
 
+        if exists(novelty_reward):
+            assert exists(novelty_value), 'novelty_reward needs a dedicated novelty_value net for the novelty reward track'
+
         self.actor = actor
         self.critic_wrapper = critic_wrapper
         self.value = value
         self.env_value = env_value
+        self.novelty_value = novelty_value
+        self.novelty_reward = novelty_reward
+        self.novelty_reward_weight = float(novelty_reward_weight)
+        self.novelty_state_fn = default(novelty_state_fn, lambda states: states)
         self.action_type = action_type
         self.add_env_rewards = add_env_rewards
         self.separate_env_rewards = separate_env_rewards
@@ -857,6 +915,10 @@ class DistanceRewardPPO(Module):
         if exists(self.env_value):
             self.env_value_opt = AdamW(self.env_value.parameters(), lr = default(value_lr, critic_lr), weight_decay = weight_decay)
 
+        self.novelty_value_opt = None
+        if exists(self.novelty_value):
+            self.novelty_value_opt = AdamW(self.novelty_value.parameters(), lr = default(value_lr, critic_lr), weight_decay = weight_decay)
+
         self.negative_buffer = deque(maxlen = critic_negative_buffer_size)
 
         self.device = torch.device(device) if exists(device) else torch.device('cpu')
@@ -879,6 +941,9 @@ class DistanceRewardPPO(Module):
             )
 
         self.to(self.device)
+
+        if exists(self.novelty_reward) and self.device.type == 'mps':
+            self.novelty_reward.cpu()
 
     # tensor helpers
 
@@ -1153,6 +1218,18 @@ class DistanceRewardPPO(Module):
 
         return sum(losses) / len(losses) if losses else 0.
 
+    def _novelty_rewards(self, states, next_states, dones, novelty_rewards = None):
+        if exists(novelty_rewards):
+            return self._to_tensor(novelty_rewards, torch.float32), 0.
+
+        rewards, epiplexity = self.novelty_reward(
+            self.novelty_state_fn(states),
+            next_states = self.novelty_state_fn(next_states),
+            dones = dones,
+            return_epiplexity = True
+        )
+        return rewards, epiplexity.mean().item()
+
     # public update
 
     def update(
@@ -1167,6 +1244,8 @@ class DistanceRewardPPO(Module):
         aux_rewards = None,
         base_rewards = None,
         env_reward_weight: float | None = None,
+        novelty_rewards = None,
+        novelty_reward_weight: float | None = None,
         critic_steps: int | None = None,
         ppo_epochs: int | None = None,
         truncated = None,
@@ -1211,6 +1290,13 @@ class DistanceRewardPPO(Module):
         flat_goals = rearrange(goals, 'n t g -> (n t) g')
         flat_success = rearrange(success, 'n t -> (n t)') if exists(success) else None
 
+        # novelty track activation
+
+        has_novelty = exists(novelty_rewards) or exists(self.novelty_reward)
+        novelty_reward_weight = clamp_unit(default(novelty_reward_weight, self.novelty_reward_weight)) if has_novelty else 0.
+        active_novelty = has_novelty and novelty_reward_weight > 0.
+        novelty_epiplexity = 0.
+
         # reward
 
         with torch.no_grad():
@@ -1248,70 +1334,71 @@ class DistanceRewardPPO(Module):
             if self.separate_env_rewards:
                 env_values, env_next_values = value_predictions(self.env_value, self.env_value_hl_gauss)
 
+            if active_novelty:
+                assert exists(self.novelty_value), 'novelty reward track requires a dedicated novelty_value net'
+                novelty_rewards, novelty_epiplexity = self._novelty_rewards(states, next_states, terminated | truncated, novelty_rewards)
+                assert novelty_rewards.shape == crl_rewards.shape
+                novelty_values, novelty_next_values = value_predictions(self.novelty_value)
+
         done_mask = (~(terminated | truncated)).float() if self.mask_done_advantages else None
-        env_reward_weight = default(env_reward_weight, self.env_reward_weight)
-        env_reward_weight = min(max(float(env_reward_weight), 0.), 1.)
+        env_reward_weight = clamp_unit(default(env_reward_weight, self.env_reward_weight))
         crl_reward_weight = 1. - env_reward_weight
+        exploit_weight = 1. - novelty_reward_weight
 
-        # separate env reward stream: own value net / GAE, advantages blended by weight (Mysore et al.)
+        if exists(aux_rewards):
+            crl_rewards = crl_rewards + self._to_tensor(aux_rewards, torch.float32)
 
-        if self.separate_env_rewards:
-            assert exists(base_rewards), 'base_rewards must be passed when separate_env_rewards is enabled'
+        use_env_rewards = self.separate_env_rewards or self.add_env_rewards
+        if use_env_rewards:
+            assert exists(base_rewards), 'base_rewards must be passed when env rewards are enabled'
             base_rewards = self._to_tensor(base_rewards, torch.float32)
             assert base_rewards.shape == crl_rewards.shape
 
-            if exists(aux_rewards):
-                crl_rewards = crl_rewards + self._to_tensor(aux_rewards, torch.float32)
+        # assemble active reward tracks: own value net / GAE per track, advantages combined by weight (Mysore et al.)
 
-            gae = calc_gae(
-                stack((base_rewards, crl_rewards), dim = -1),
-                stack((env_values, values), dim = -1),
-                terminated = terminated,
-                truncated = truncated,
-                gamma = self.discount,
-                lam = self.lam,
-                next_values = stack((env_next_values, next_values), dim = -1),
-                group_dim = -1,
-                finite_time = self.finite_time_gae,
-                return_advantages = True
-            )
+        if self.separate_env_rewards:
+            tracks = [
+                ('env', base_rewards, env_values, env_next_values, exploit_weight * env_reward_weight),
+                ('crl', crl_rewards, values, next_values, exploit_weight * crl_reward_weight)
+            ]
+        else:
+            rewards = base_rewards + crl_rewards if self.add_env_rewards else crl_rewards
+            tracks = [('crl', rewards, values, next_values, exploit_weight)]
 
+        if active_novelty:
+            tracks.append(('novelty', novelty_rewards, novelty_values, novelty_next_values, novelty_reward_weight))
+
+        track_names, track_rewards, track_values, track_next_values, track_weights = zip(*tracks)
+        is_multi = len(tracks) > 1
+
+        gae = calc_gae(
+            stack(track_rewards, dim = -1) if is_multi else track_rewards[0],
+            stack(track_values, dim = -1) if is_multi else track_values[0],
+            terminated = terminated,
+            truncated = truncated,
+            gamma = self.discount,
+            lam = self.lam,
+            next_values = stack(track_next_values, dim = -1) if is_multi else track_next_values[0],
+            group_dim = -1,
+            finite_time = self.finite_time_gae,
+            return_advantages = True
+        )
+
+        if is_multi:
             advantages = combine_grouped_advantages(
                 gae.advantages,
-                weights = torch.tensor((env_reward_weight, crl_reward_weight), device = self.device),
+                weights = torch.tensor(track_weights, device = self.device, dtype = torch.float32),
                 normalize = True,
                 group_dim = -1,
                 mask = done_mask,
                 reduce = 'sum'
             )
-
-            env_returns, crl_returns = gae.returns.unbind(dim = -1)
-            env_advantages, crl_advantages = gae.advantages.unbind(dim = -1)
+            track_returns = dict(zip(track_names, gae.returns.unbind(dim = -1)))
+            track_advantages = dict(zip(track_names, gae.advantages.unbind(dim = -1)))
         else:
-            rewards = crl_rewards
-            if exists(aux_rewards):
-                rewards = rewards + self._to_tensor(aux_rewards, torch.float32)
-
-            if self.add_env_rewards:
-                assert exists(base_rewards), 'base_rewards must be passed when add_env_rewards is enabled'
-                base_rewards = self._to_tensor(base_rewards, torch.float32)
-                assert base_rewards.shape == crl_rewards.shape
-                rewards = base_rewards + rewards
-
-            gae = calc_gae(
-                rewards,
-                values,
-                terminated = terminated,
-                truncated = truncated,
-                gamma = self.discount,
-                lam = self.lam,
-                next_values = next_values,
-                finite_time = self.finite_time_gae,
-                return_advantages = True
-            )
-
             advantages = gae.advantages
-            crl_returns, crl_advantages = gae.returns, gae.advantages
+            track_returns = dict(crl = gae.returns)
+            track_advantages = dict(crl = gae.advantages)
 
         # value regression to the GAE returns
 
@@ -1327,8 +1414,9 @@ class DistanceRewardPPO(Module):
                 hl_gauss = hl_gauss
             )
 
-        value_loss = update_value(self.value, self.value_opt, crl_returns, self.crl_value_hl_gauss)
-        env_value_loss = update_value(self.env_value, self.env_value_opt, env_returns, self.env_value_hl_gauss) if self.separate_env_rewards else 0.
+        value_loss = update_value(self.value, self.value_opt, track_returns['crl'], self.crl_value_hl_gauss)
+        env_value_loss = update_value(self.env_value, self.env_value_opt, track_returns['env'], self.env_value_hl_gauss) if self.separate_env_rewards else 0.
+        novelty_value_loss = update_value(self.novelty_value, self.novelty_value_opt, track_returns['novelty']) if active_novelty else 0.
 
         ppo_metrics = self._ppo_update(
             states,
@@ -1342,15 +1430,17 @@ class DistanceRewardPPO(Module):
         def mean_std(t):
             return t.mean().item(), t.std().item()
 
-        use_env_rewards = self.separate_env_rewards or self.add_env_rewards
         reward_mean = crl_step_rewards.mean().item() if self.separate_env_rewards else rewards.mean().item()
         env_reward_mean = base_rewards.mean().item() if use_env_rewards else 0.
+        novelty_reward_mean = novelty_rewards.mean().item() if active_novelty else 0.
 
         value_mean, value_std = mean_std(values)
         env_value_mean, env_value_std = mean_std(env_values) if self.separate_env_rewards else (0., 0.)
+        novelty_value_mean, novelty_value_std = mean_std(novelty_values) if active_novelty else (0., 0.)
         advantage_mean, advantage_std = mean_std(advantages)
-        env_advantage_mean, env_advantage_std = mean_std(env_advantages) if self.separate_env_rewards else (0., 0.)
-        crl_advantage_mean, crl_advantage_std = mean_std(crl_advantages)
+        env_advantage_mean, env_advantage_std = mean_std(track_advantages['env']) if self.separate_env_rewards else (0., 0.)
+        crl_advantage_mean, crl_advantage_std = mean_std(track_advantages['crl'])
+        novelty_advantage_mean, novelty_advantage_std = mean_std(track_advantages['novelty']) if active_novelty else (0., 0.)
 
         return dict(
             critic_loss = critic_loss,
@@ -1358,21 +1448,29 @@ class DistanceRewardPPO(Module):
             self_top1_err = float(self.last_self_top1_err),
             value_loss = value_loss,
             env_value_loss = env_value_loss,
+            novelty_value_loss = novelty_value_loss,
             distance_mean = distances.mean().item(),
             value_mean = value_mean,
             value_std = value_std,
             reward_mean = reward_mean,
             crl_reward_mean = crl_step_rewards.mean().item(),
             env_reward_mean = env_reward_mean,
+            novelty_reward_mean = novelty_reward_mean,
+            novelty_epiplexity = novelty_epiplexity,
             env_value_mean = env_value_mean,
             env_value_std = env_value_std,
+            novelty_value_mean = novelty_value_mean,
+            novelty_value_std = novelty_value_std,
             env_reward_weight = env_reward_weight,
+            novelty_reward_weight = novelty_reward_weight,
             advantage_mean = advantage_mean,
             advantage_std = advantage_std,
             env_advantage_mean = env_advantage_mean,
             env_advantage_std = env_advantage_std,
             crl_advantage_mean = crl_advantage_mean,
             crl_advantage_std = crl_advantage_std,
+            novelty_advantage_mean = novelty_advantage_mean,
+            novelty_advantage_std = novelty_advantage_std,
             **ppo_metrics
         )
 
@@ -1419,6 +1517,13 @@ def main(
     env_reward_weight = 0.5,
     env_reward_weight_start = None,
     env_reward_weight_anneal_updates = None,
+    use_novelty = True,
+    novelty_weight_start = 0.6,
+    novelty_weight_end = 0.,
+    novelty_anneal_updates = None,
+    novelty_schedule = 'cosine',
+    novelty_stride = 4,
+    novelty_max_window = None,
     exploration_goal_prob = None,
     room_widths = None,
     wall_penalty = 0.,
@@ -1588,6 +1693,13 @@ def main(
 
     value = make_value()
     env_value = make_value() if separate_env_rewards else None
+    novelty_value = make_value() if use_novelty else None
+    novelty_reward = make_novelty_reward(
+        dim_state,
+        stride = novelty_stride,
+        max_window = novelty_max_window,
+        seed = seed
+    ) if use_novelty else None
 
     state_to_goal_fn = (lambda t: t[..., :dim_goal]) if dim_goal < dim_state else None
 
@@ -1596,6 +1708,9 @@ def main(
         critic_wrapper,
         value = value,
         env_value = env_value,
+        novelty_value = novelty_value,
+        novelty_reward = novelty_reward,
+        novelty_reward_weight = novelty_weight_start if use_novelty else 0.,
         add_env_rewards = add_env_rewards,
         separate_env_rewards = separate_env_rewards,
         env_reward_weight = env_reward_weight,
@@ -1636,6 +1751,7 @@ def main(
     solved_count = 0
     history = []
     anneal_updates = default(env_reward_weight_anneal_updates, num_updates)
+    novelty_anneal_steps = default(novelty_anneal_updates, max((num_updates - random_warmup_updates) // 2, 1))
 
     def current_env_reward_weight(update):
         if not separate_env_rewards:
@@ -1644,14 +1760,26 @@ def main(
         if not exists(env_reward_weight_start):
             return env_reward_weight
 
-        progress = min(1., update / max(anneal_updates, 1))
-        return env_reward_weight_start + (env_reward_weight - env_reward_weight_start) * progress
+        return anneal_weight(update, env_reward_weight_start, env_reward_weight, anneal_updates, schedule = 'linear')
+
+    def current_novelty_reward_weight(update):
+        if not use_novelty:
+            return 0.
+
+        return anneal_weight(
+            max(update - random_warmup_updates - 1, 0),
+            novelty_weight_start,
+            novelty_weight_end,
+            novelty_anneal_steps,
+            schedule = novelty_schedule
+        )
 
     for update in range(1, num_updates + 1):
         if cfg['goals_from_env']:
             set_curriculum(envs, update, curriculum_start_radius, curriculum_step, curriculum_max_radius)
 
         env_weight = current_env_reward_weight(update)
+        novelty_weight = current_novelty_reward_weight(update)
 
         raw_states = np.zeros((num_envs, rollout_len, dim_state), dtype = np.float32)
         raw_next_states = np.zeros_like(raw_states)
@@ -1735,20 +1863,28 @@ def main(
                 critic_loss = critic_loss,
                 value_loss = 0.,
                 env_value_loss = 0.,
+                novelty_value_loss = 0.,
                 distance_mean = 0.,
                 value_mean = 0.,
                 reward_mean = 0.,
                 crl_reward_mean = 0.,
                 env_reward_mean = 0.,
+                novelty_reward_mean = 0.,
+                novelty_epiplexity = 0.,
                 env_value_mean = 0.,
                 env_value_std = 0.,
+                novelty_value_mean = 0.,
+                novelty_value_std = 0.,
                 env_reward_weight = env_weight,
+                novelty_reward_weight = novelty_weight,
                 advantage_mean = 0.,
                 advantage_std = 0.,
                 env_advantage_mean = 0.,
                 env_advantage_std = 0.,
                 crl_advantage_mean = 0.,
                 crl_advantage_std = 0.,
+                novelty_advantage_mean = 0.,
+                novelty_advantage_std = 0.,
                 policy_loss = 0.,
                 entropy = 0.
             )
@@ -1770,7 +1906,8 @@ def main(
                 success = success_rewards,
                 aux_rewards = aux_rewards,
                 base_rewards = env_rewards if use_env_rewards else None,
-                env_reward_weight = env_weight
+                env_reward_weight = env_weight,
+                novelty_reward_weight = novelty_weight
             )
 
         row = dict(
@@ -1785,6 +1922,9 @@ def main(
             reward_log = f"reward {metrics['reward_mean']:+.4f} (crl {metrics['crl_reward_mean']:+.4f} + env {metrics['env_reward_mean']:+.4f})"
         else:
             reward_log = f"reward {metrics['reward_mean']:+.4f}"
+
+        if use_novelty:
+            reward_log = f"{reward_log} | nov {metrics['novelty_reward_mean']:+.4f} (epx {metrics['novelty_epiplexity']:.2f}, w {metrics['novelty_reward_weight']:.2f})"
 
         if divisible_by(update, eval_every) or update == 1:
             if cfg['goals_from_env']:
@@ -1865,6 +2005,12 @@ def main(
                 if exists(env_value):
                     torch.save(env_value.state_dict(), f'{checkpoint_folder}/env-value-best.pt')
 
+                if exists(novelty_value):
+                    torch.save(novelty_value.state_dict(), f'{checkpoint_folder}/novelty-value-best.pt')
+
+                if exists(novelty_reward):
+                    torch.save(novelty_reward.state_dict(), f'{checkpoint_folder}/novelty-reward-best.pt')
+
                 if exists(rms):
                     torch.save(rms.state_dict(), f'{checkpoint_folder}/rms-best.pt')
 
@@ -1931,6 +2077,12 @@ def main(
 
     if exists(env_value):
         torch.save(env_value.state_dict(), f'{checkpoint_folder}/env-value-final.pt')
+
+    if exists(novelty_value):
+        torch.save(novelty_value.state_dict(), f'{checkpoint_folder}/novelty-value-final.pt')
+
+    if exists(novelty_reward):
+        torch.save(novelty_reward.state_dict(), f'{checkpoint_folder}/novelty-reward-final.pt')
 
     if exists(rms):
         torch.save(rms.state_dict(), f'{checkpoint_folder}/rms-final.pt')
