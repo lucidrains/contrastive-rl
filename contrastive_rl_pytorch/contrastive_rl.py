@@ -15,7 +15,6 @@ from torch.utils.data import TensorDataset, DataLoader
 from einops import einsum, rearrange, repeat
 from torch_einops_utils import lens_to_mask, masked_mean, safe_cat, z_score
 from torch_einops_utils.device import fallback_from
-from torch_einops_utils.shape import shape
 
 from accelerate import Accelerator
 from tqdm import tqdm
@@ -89,6 +88,13 @@ def cycle(dl):
 def arange_from_tensor_dim(t, dim = 0):
     length = t.shape[dim]
     return arange(length, device = t.device)
+
+def make_pbar(num_steps: int, pbar, is_main_process: bool):
+    if pbar is False:
+        return tqdm(range(num_steps), disable = True)
+
+    pbar_fn = default(pbar, tqdm)
+    return pbar_fn(range(num_steps), disable = not is_main_process)
 
 # distance helper
 
@@ -325,7 +331,77 @@ def cayley_rotation(a, eye):
 
 # contrastive learning
 
-class ContrastiveLearning(Module):
+class BaseContrastiveLearning(Module):
+    def __init__(
+        self,
+        *,
+        l2norm_embed = False,
+        use_euclidean = False,
+        rotation_dim: int | None = None,
+        time_weight = 0.,
+        sep_weight = 0.,
+        goal_eps = 0.25,
+        temporal_distance_type: str | None = None
+    ):
+        super().__init__()
+
+        has_temporal = time_weight > 0. or sep_weight > 0.
+        has_rotation = exists(rotation_dim)
+        temporal_distance_type = default(temporal_distance_type, 'euclidean' if use_euclidean else 'squared_chord')
+
+        assert time_weight >= 0. and sep_weight >= 0., 'temporal weights must be non-negative'
+        assert goal_eps >= 0., 'goal_eps must be non-negative'
+        assert temporal_distance_type in TEMPORAL_DISTANCE_TYPES
+        assert not (has_temporal and temporal_distance_type in TEMPORAL_DISTANCE_TYPES[1:] and not l2norm_embed), 'hyperspherical temporal distance requires l2norm_embed'
+        assert not has_rotation or rotation_dim >= 1
+        assert not (has_rotation and (use_euclidean or not l2norm_embed)), 'rotation requires l2norm and cosine similarity'
+
+        self.l2norm_embed = l2norm_embed
+        self.use_euclidean = use_euclidean
+        self.time_weight = time_weight
+        self.sep_weight = sep_weight
+        self.goal_eps = goal_eps
+        self.temporal_distance_type = temporal_distance_type
+        self.accepts_temporal_targets = has_temporal
+
+        self.has_rotation = has_rotation
+        self.rotation_param = Parameter(torch.zeros(rotation_dim, rotation_dim)) if has_rotation else None
+        self.register_buffer('eye', torch.eye(rotation_dim) if has_rotation else None, persistent = False)
+
+    @property
+    def rotation(self):
+        return cayley_rotation(self.rotation_param, self.eye)
+
+    def prepare_embeddings(self, embeds1, embeds2):
+        if self.l2norm_embed:
+            embeds1, embeds2 = map(l2norm, (embeds1, embeds2))
+
+        if self.has_rotation and not self.use_euclidean:
+            assert embeds2.shape[-1] == self.rotation_param.shape[0], f'rotation dim {self.rotation_param.shape[0]} must match embed dim {embeds2.shape[-1]}'
+            embeds2 = einsum(self.rotation, embeds2, 'i j, ... j -> ... i')  # rotate goal
+
+        return embeds1, embeds2
+
+    def calc_temporal_loss(self, embeds1, embeds2, delta_times, raw_discount, goal_states):
+        if not self.accepts_temporal_targets:
+            return embeds1.new_zeros(())
+
+        assert exists(delta_times) and exists(raw_discount)
+
+        return calc_embedding_temporal_loss(
+            embeds1,
+            embeds2,
+            distance_type = self.temporal_distance_type,
+            l2norm_embed = self.l2norm_embed,
+            delta_times = delta_times,
+            raw_discount = raw_discount,
+            goal_states = goal_states,
+            time_weight = self.time_weight,
+            sep_weight = self.sep_weight,
+            goal_eps = self.goal_eps
+        )
+
+class ContrastiveLearning(BaseContrastiveLearning):
     def __init__(
         self,
         l2norm_embed = True,
@@ -340,53 +416,32 @@ class ContrastiveLearning(Module):
         goal_eps = 0.25,
         temporal_distance_type: str | None = None
     ):
-        super().__init__()
+        super().__init__(
+            l2norm_embed = l2norm_embed,
+            use_euclidean = use_euclidean,
+            rotation_dim = rotation_dim,
+            time_weight = time_weight,
+            sep_weight = sep_weight,
+            goal_eps = goal_eps,
+            temporal_distance_type = temporal_distance_type
+        )
 
-        has_time_loss = time_weight > 0.
-        has_sep_loss = sep_weight > 0.
-        has_temporal = has_time_loss or has_sep_loss
         has_lse_reg = lse_reg_weight > 0.
-        has_rotation = exists(rotation_dim)
-
-        temporal_distance_type = default(temporal_distance_type, 'euclidean' if use_euclidean else 'squared_chord')
 
         assert learned_temp or scale > 0.
         assert lse_reg_weight >= 0.
-        assert time_weight >= 0. and sep_weight >= 0., 'temporal weights must be non-negative'
-        assert goal_eps >= 0., 'goal_eps must be non-negative'
-        assert temporal_distance_type in TEMPORAL_DISTANCE_TYPES
-        assert not (has_temporal and temporal_distance_type in TEMPORAL_DISTANCE_TYPES[1:] and not l2norm_embed), 'hyperspherical temporal distance requires l2norm_embed'
-        assert not has_rotation or rotation_dim >= 1
         assert not (symmetric and has_lse_reg), 'lse_reg_weight requires symmetric = False'
         assert not (l2norm_embed and has_lse_reg), 'lse_reg_weight cannot be enabled with l2norm_embed'
-        assert not (has_rotation and (use_euclidean or not l2norm_embed)), 'rotation requires l2norm and cosine similarity'
 
-        self.l2norm_embed = l2norm_embed
-        self.use_euclidean = use_euclidean
         self.symmetric = symmetric
         self.has_lse_reg = has_lse_reg
         self.lse_reg_weight = lse_reg_weight
         self.scale_value = scale
-        self.time_weight = time_weight
-        self.sep_weight = sep_weight
-        self.goal_eps = goal_eps
-        self.temporal_distance_type = temporal_distance_type
-        self.accepts_temporal_targets = has_temporal
-        self.has_rotation = has_rotation
-        self.rotation_param = Parameter(torch.zeros(rotation_dim, rotation_dim)) if has_rotation else None
-        self.register_buffer('eye', torch.eye(rotation_dim) if has_rotation else None, persistent = False)
-
-        self.learned_log_temp = None
-        if learned_temp:
-            self.learned_log_temp = Parameter(tensor(1.))
+        self.learned_log_temp = Parameter(tensor(1.)) if learned_temp else None
 
     @property
     def scale(self):
         return self.learned_log_temp.exp() if exists(self.learned_log_temp) else self.scale_value
-
-    @property
-    def rotation(self):
-        return cayley_rotation(self.rotation_param, self.eye)
 
     def forward(
         self,
@@ -397,21 +452,14 @@ class ContrastiveLearning(Module):
         raw_discount = None,
         goal_states = None
     ):
-        if self.l2norm_embed:
-            embeds1, embeds2 = map(l2norm, (embeds1, embeds2))
-
-        if self.has_rotation and not self.use_euclidean:
-            assert embeds2.shape[-1] == self.rotation_param.shape[0], f'rotation dim {self.rotation_param.shape[0]} must match embed dim {embeds2.shape[-1]}'
-            embeds2 = einsum(self.rotation, embeds2, 'i j, ... j -> ... i')  # rotate goal
+        embeds1, embeds2 = self.prepare_embeddings(embeds1, embeds2)
 
         sim = calc_similarity(
             embeds1,
             embeds2,
             use_euclidean = self.use_euclidean,
             all_pairs = not return_contrastive_score
-        )
-
-        sim = sim * self.scale
+        ) * self.scale
 
         if return_contrastive_score:
             return sim
@@ -419,7 +467,6 @@ class ContrastiveLearning(Module):
         # labels, which is 1 across diagonal
 
         labels = arange_from_tensor_dim(embeds1, dim = 0)
-
         loss = F.cross_entropy(sim, labels)
 
         if self.symmetric:
@@ -428,25 +475,9 @@ class ContrastiveLearning(Module):
         if self.has_lse_reg:
             loss = loss + self.lse_reg_weight * sim.logsumexp(dim = -1).square().mean()
 
-        if self.accepts_temporal_targets:
-            assert exists(delta_times) and exists(raw_discount)
+        return loss + self.calc_temporal_loss(embeds1, embeds2, delta_times, raw_discount, goal_states)
 
-            loss = loss + calc_embedding_temporal_loss(
-                embeds1,
-                embeds2,
-                distance_type = self.temporal_distance_type,
-                l2norm_embed = self.l2norm_embed,
-                delta_times = delta_times,
-                raw_discount = raw_discount,
-                goal_states = goal_states,
-                time_weight = self.time_weight,
-                sep_weight = self.sep_weight,
-                goal_eps = self.goal_eps
-            )
-
-        return loss
-
-class SigmoidContrastiveLearning(Module):
+class SigmoidContrastiveLearning(BaseContrastiveLearning):
     def __init__(
         self,
         bias = 0.,
@@ -459,45 +490,22 @@ class SigmoidContrastiveLearning(Module):
         goal_eps = 0.25,
         temporal_distance_type: str | None = None
     ):
-        super().__init__()
-
-        has_time_loss = time_weight > 0.
-        has_sep_loss = sep_weight > 0.
-        has_temporal = has_time_loss or has_sep_loss
-        has_rotation = exists(rotation_dim)
-
-        temporal_distance_type = default(temporal_distance_type, 'euclidean' if use_euclidean else 'squared_chord')
-
-        assert time_weight >= 0. and sep_weight >= 0., 'temporal weights must be non-negative'
-        assert goal_eps >= 0., 'goal_eps must be non-negative'
-        assert temporal_distance_type in TEMPORAL_DISTANCE_TYPES
-        assert not (has_temporal and temporal_distance_type in TEMPORAL_DISTANCE_TYPES[1:] and not l2norm_embed), 'hyperspherical temporal distance requires l2norm_embed'
-        assert not has_rotation or rotation_dim >= 1
-        assert not (has_rotation and (use_euclidean or not l2norm_embed)), 'rotation requires l2norm and cosine similarity'
+        super().__init__(
+            l2norm_embed = l2norm_embed,
+            use_euclidean = use_euclidean,
+            rotation_dim = rotation_dim,
+            time_weight = time_weight,
+            sep_weight = sep_weight,
+            goal_eps = goal_eps,
+            temporal_distance_type = temporal_distance_type
+        )
 
         self.bias = bias
-        self.l2norm_embed = l2norm_embed
-        self.use_euclidean = use_euclidean
-        self.time_weight = time_weight
-        self.sep_weight = sep_weight
-        self.goal_eps = goal_eps
-        self.temporal_distance_type = temporal_distance_type
-        self.accepts_temporal_targets = has_temporal
-        self.has_rotation = has_rotation
-        self.rotation_param = Parameter(torch.zeros(rotation_dim, rotation_dim)) if has_rotation else None
-        self.register_buffer('eye', torch.eye(rotation_dim) if has_rotation else None, persistent = False)
-
-        self.learned_log_scale = None
-        if learned_scale:
-            self.learned_log_scale = Parameter(tensor(1.)) # starts at ~2.7
+        self.learned_log_scale = Parameter(tensor(1.)) if learned_scale else None  # starts at ~2.7
 
     @property
     def scale(self):
         return self.learned_log_scale.exp() if exists(self.learned_log_scale) else 1.
-
-    @property
-    def rotation(self):
-        return cayley_rotation(self.rotation_param, self.eye)
 
     def forward(
         self,
@@ -508,52 +516,23 @@ class SigmoidContrastiveLearning(Module):
         raw_discount = None,
         goal_states = None
     ):
-        if self.l2norm_embed:
-            embeds1, embeds2 = map(l2norm, (embeds1, embeds2))
-
-        if self.has_rotation and not self.use_euclidean:
-            assert embeds2.shape[-1] == self.rotation_param.shape[0], f'rotation dim {self.rotation_param.shape[0]} must match embed dim {embeds2.shape[-1]}'
-            embeds2 = einsum(self.rotation, embeds2, 'i j, ... j -> ... i')  # rotate goal
+        embeds1, embeds2 = self.prepare_embeddings(embeds1, embeds2)
 
         sim = calc_similarity(
             embeds1,
             embeds2,
             use_euclidean = self.use_euclidean,
             all_pairs = not return_contrastive_score
-        )
-
-        sim = sim * self.scale + self.bias
-
-        batch, *_ = sim.shape
+        ) * self.scale + self.bias
 
         if return_contrastive_score:
             return sim
 
-        # labels
-
+        batch = sim.shape[0]
         labels = torch.eye(batch, device = sim.device)
-
-        # binary cross entropy
-
         loss = F.binary_cross_entropy_with_logits(sim, labels)
 
-        if self.accepts_temporal_targets:
-            assert exists(delta_times) and exists(raw_discount)
-
-            loss = loss + calc_embedding_temporal_loss(
-                embeds1,
-                embeds2,
-                distance_type = self.temporal_distance_type,
-                l2norm_embed = self.l2norm_embed,
-                delta_times = delta_times,
-                raw_discount = raw_discount,
-                goal_states = goal_states,
-                time_weight = self.time_weight,
-                sep_weight = self.sep_weight,
-                goal_eps = self.goal_eps
-            )
-
-        return loss
+        return loss + self.calc_temporal_loss(embeds1, embeds2, delta_times, raw_discount, goal_states)
 
 # compatibility alias - temporal regularization lives on the sigmoid critic
 
@@ -695,6 +674,16 @@ def contrastive_distance_rewards(
 
     return ContrastiveRewardOutput(rewards, step_rewards, distances)
 
+def split_state_action(x, dim_state: int, dim_action: int):
+    state = x[..., :dim_state]
+    action = x[..., dim_state:(dim_state + dim_action)]
+    extra = x[..., (dim_state + dim_action):]
+
+    if extra.shape[-1] > 0:
+        state = cat((state, extra), dim = -1)
+
+    return state, action
+
 class FactorizedActionEncoder(Module):
     # FaStR CP feature only: psi(s, a) = phi_s(s) * phi_a(a) - Wu & Li 2026, arXiv:2607.13498
     # paper also uses beta-conditioned m(s'), RP-NCE, and an RFF/TD3 critic
@@ -725,12 +714,7 @@ class FactorizedActionEncoder(Module):
             self.state_norm = self.action_norm = None
 
     def forward(self, x):
-        state = x[..., :self.dim_state]
-        action = x[..., self.dim_state:(self.dim_state + self.dim_action)]
-        extra = x[..., (self.dim_state + self.dim_action):]
-
-        if extra.shape[-1] > 0:
-            state = cat((state, extra), dim = -1)
+        state, action = split_state_action(x, self.dim_state, self.dim_action)
 
         phi_s = self.state_encoder(state)
         phi_a = self.action_encoder(action)
@@ -759,12 +743,7 @@ class TuckerActionEncoder(Module):
         self.dim_action = dim_action
 
     def forward(self, x):
-        state = x[..., :self.dim_state]
-        action = x[..., self.dim_state:(self.dim_state + self.dim_action)]
-        extra = x[..., (self.dim_state + self.dim_action):]
-
-        if extra.shape[-1] > 0:
-            state = cat((state, extra), dim = -1)
+        state, action = split_state_action(x, self.dim_state, self.dim_action)
 
         phi_s = self.state_encoder(state)
         phi_a = self.action_encoder(action)
@@ -804,12 +783,7 @@ class BlockDiagonalTuckerActionEncoder(Module):
         return self.dim_embed * self.block_size
 
     def forward(self, x):
-        state = x[..., :self.dim_state]
-        action = x[..., self.dim_state:(self.dim_state + self.dim_action)]
-        extra = x[..., (self.dim_state + self.dim_action):]
-
-        if extra.shape[-1] > 0:
-            state = cat((state, extra), dim = -1)
+        state, action = split_state_action(x, self.dim_state, self.dim_action)
 
         block_size = self.block_size
         phi_s = rearrange(self.state_encoder(state), '... (g i) -> ... g i', i = block_size)
@@ -837,12 +811,7 @@ class FiLMStateActionEncoder(Module):
         self.dim_action = dim_action
 
     def forward(self, x):
-        state = x[..., :self.dim_state]
-        action = x[..., self.dim_state:(self.dim_state + self.dim_action)]
-        extra = x[..., (self.dim_state + self.dim_action):]
-
-        if extra.shape[-1] > 0:
-            state = cat((state, extra), dim = -1)
+        state, action = split_state_action(x, self.dim_state, self.dim_action)
 
         cond = self.action_encoder(action)
         hidden = self.state_encoder(state, cond = cond)
@@ -893,19 +862,17 @@ class ActionContrastiveWrapper(ContrastiveWrapper):
         null = self.null_feat(action_feat.shape[0], action_feat.shape[-1], action_feat.device)
         return torch.where(rearrange(mask, 'b -> b 1'), null, action_feat)
 
-    def null_action_feat(self, actions):
-        action_feat = self.action_feat(actions)
-        if action_feat.ndim > 2:
-            action_feat = rearrange(action_feat, 'b ... -> b (...)')
+    def flat_action_feat(self, action):
+        feat = self.action_feat(action)
+        return rearrange(feat, 'b ... -> b (...)') if feat.ndim > 2 else feat
 
+    def null_action_feat(self, actions):
+        action_feat = self.flat_action_feat(actions)
         return self.null_feat(action_feat.shape[0], action_feat.shape[-1], action_feat.device)
 
     def forward(self, past, future, past_action = None, **kwargs):
         if exists(past_action):
-            action_feat = self.action_feat(past_action)
-            if action_feat.ndim > 2:
-                action_feat = rearrange(action_feat, 'b ... -> b (...)')
-            action_feat = self.dropout_action(action_feat)
+            action_feat = self.dropout_action(self.flat_action_feat(past_action))
         else:
             action_feat = self.null_feat(past.shape[0], device = past.device)
 
@@ -915,9 +882,7 @@ class ActionContrastiveWrapper(ContrastiveWrapper):
         if exists(past_action_feat):
             action_feat = past_action_feat
         elif exists(past_action):
-            action_feat = self.action_feat(past_action)
-            if action_feat.ndim > 2:
-                action_feat = rearrange(action_feat, 'b ... -> b (...)')
+            action_feat = self.flat_action_feat(past_action)
         else:
             action_feat = self.null_feat(past.shape[0], device = past.device)
 
@@ -1017,11 +982,11 @@ class ContrastiveRLTrainer(Module):
 
     @property
     def use_sigmoid(self):
-        return self.contrast_wrapper.use_sigmoid
+        return isinstance(self.unwrapped_contrast_wrapper.contrastive_learn, SigmoidContrastiveLearning)
 
     @property
     def sigmoid_bias(self):
-        return self.contrast_wrapper.sigmoid_bias
+        return getattr(self.unwrapped_contrast_wrapper.contrastive_learn, 'bias', 0.)
 
     @property
     def device(self):
@@ -1068,13 +1033,7 @@ class ContrastiveRLTrainer(Module):
         # training steps
 
         loss_item = 0.
-
-        if pbar is False:
-            pbar = partial(tqdm, disable = True)
-            pbar_instance = pbar(range(num_train_steps))
-        else:
-            pbar = default(pbar, tqdm)
-            pbar_instance = pbar(range(num_train_steps), disable = not self.accelerator.is_main_process)
+        pbar_instance = make_pbar(num_train_steps, pbar, self.accelerator.is_main_process)
 
         for _ in pbar_instance:
 
@@ -1354,13 +1313,7 @@ class ActorTrainer(Module):
         # training loop
 
         self.actor.train()
-
-        if pbar is False:
-            pbar = partial(tqdm, disable = True)
-            pbar_instance = pbar(range(num_train_steps))
-        else:
-            pbar = default(pbar, tqdm)
-            pbar_instance = pbar(range(num_train_steps), disable = not self.accelerator.is_main_process)
+        pbar_instance = make_pbar(num_train_steps, pbar, self.accelerator.is_main_process)
 
         for _ in pbar_instance:
 
@@ -1379,18 +1332,8 @@ class ActorTrainer(Module):
 
             batch_discount = None
             if self.discount_condition:
-                raw_discount = default(
-                    discount,
-                    sample_discount(self.discount, batch, device = device)
-                )
-                if not is_tensor(raw_discount):
-                    raw_discount = torch.full((batch, 1), float(raw_discount), device = device)
-                elif raw_discount.ndim == 1:
-                    raw_discount = rearrange(raw_discount, 'b -> b 1')
-
-                discount_batch, *_ = raw_discount.shape
-
-                if discount_batch != batch:
+                raw_discount = sample_discount(default(discount, self.discount), batch, device = device)
+                if raw_discount.shape[0] != batch:
                     raw_discount = repeat(raw_discount, '1 ... -> b ...', b = batch)
 
                 batch_discount = self.discount_transform(raw_discount)
@@ -1763,65 +1706,35 @@ class WorldModelPlanner:
         model = self.model
 
         if self.discrete_action:
-            probs = torch.full(
-                (self.horizon, self.num_actions),
-                1. / self.num_actions,
-                device = device
-            )
-
-            best_score = tensor(float('-inf'), device = device)
-            best_actions = None
-            best_latents = None
-
-            for _ in range(self.num_iters):
-                actions = torch.multinomial(
-                    probs,
-                    self.num_samples,
-                    replacement = True
-                ).t()  # n h
-
-                action_feat = model.action_feat(actions)
-                latents = model.world_model.rollout(repeat(state_embed, 'd -> n d', n = self.num_samples), action_feat)
-                scores = self._score(latents, goal_embed)
-
-                elite_indices = scores.topk(self.num_elites).indices
-                elite_actions = actions[elite_indices]
-
-                counts = stack([
-                    F.one_hot(elite_actions[:, time], self.num_actions).sum(dim = 0)
-                    for time in range(self.horizon)
-                ])
-                probs = (counts.float() + 1.) / (self.num_elites + self.num_actions)
-
-                best_index = elite_indices[0]
-                if scores[best_index] > best_score:
-                    best_score = scores[best_index]
-                    best_actions = actions[best_index]
-                    best_latents = latents[best_index]
-
-            return best_actions, best_latents, best_score
-
-        # continuous actions
-
-        mean = torch.zeros((self.horizon, model.action_dim), device = device)
-        std = torch.full_like(mean, self.init_std)
+            probs = torch.full((self.horizon, self.num_actions), 1. / self.num_actions, device = device)
+        else:
+            mean = torch.zeros((self.horizon, model.action_dim), device = device)
+            std = torch.full_like(mean, self.init_std)
 
         best_score = tensor(float('-inf'), device = device)
-        best_actions = None
-        best_latents = None
+        best_actions = best_latents = None
+        init_latents = repeat(state_embed, 'd -> n d', n = self.num_samples)
 
         for _ in range(self.num_iters):
-            actions = mean + std * torch.randn((self.num_samples, *mean.shape), device = device)
-            actions = actions.clamp(self.action_low, self.action_high)
+            if self.discrete_action:
+                actions = torch.multinomial(probs, self.num_samples, replacement = True).t()  # n h
+                action_feat = model.action_feat(actions)
+            else:
+                actions = (mean + std * torch.randn((self.num_samples, *mean.shape), device = device)).clamp(self.action_low, self.action_high)
+                action_feat = actions
 
-            latents = model.world_model.rollout(repeat(state_embed, 'd -> n d', n = self.num_samples), actions)
+            latents = model.world_model.rollout(init_latents, action_feat)
             scores = self._score(latents, goal_embed)
 
             elite_indices = scores.topk(self.num_elites).indices
             elite_actions = actions[elite_indices]
 
-            mean = elite_actions.mean(dim = 0)
-            std = elite_actions.std(dim = 0).clamp(min = self.std_min)
+            if self.discrete_action:
+                counts = F.one_hot(elite_actions, self.num_actions).sum(dim = 0).float()
+                probs = (counts + 1.) / (self.num_elites + self.num_actions)
+            else:
+                mean = elite_actions.mean(dim = 0)
+                std = elite_actions.std(dim = 0).clamp(min = self.std_min)
 
             best_index = elite_indices[0]
             if scores[best_index] > best_score:

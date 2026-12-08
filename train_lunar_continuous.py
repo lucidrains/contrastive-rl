@@ -1,482 +1,579 @@
 # /// script
+# requires-python = ">= 3.10"
 # dependencies = [
 #   "contrastive-rl-pytorch",
+#   "ema-pytorch>=0.3.0",
+#   "einops>=0.8.1",
 #   "fire",
 #   "gymnasium[box2d]",
-#   "mean-conc-beta>=0.2.1",
-#   "memmap-replay-buffer>=0.0.10",
-#   "x-mlps-pytorch>=0.6.1",
-#   "einops"
+#   "imageio[ffmpeg]",
 # ]
 # ///
 
 from __future__ import annotations
 
-import os
-os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
 import json
+import os
+import time
 from collections import deque
+from pathlib import Path
 
-import torch
-from torch import from_numpy, tensor
+os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
 
-import numpy as np
 import gymnasium as gym
+import numpy as np
 from fire import Fire
 
-from memmap_replay_buffer import ReplayBuffer
+import torch
+from torch import Tensor, arange, cat, stack, tensor
+from torch.nn.utils import clip_grad_norm_
+from torch.optim import AdamW
+
+from einops import rearrange, repeat
+from torch_einops_utils import temp_eval
 
 from contrastive_rl_pytorch import (
-    ContrastiveRLTrainer,
-    ActorTrainer,
-    ContrastiveLearning,
-    SigmoidContrastiveLearning,
-    MeanConcBetaActionAdapter,
-    FactorizedActionEncoder,
-    TuckerActionEncoder,
-    BlockDiagonalTuckerActionEncoder,
-    sample_random_state
+    LatentRolloutContrastiveRL,
+    MeanConcBetaActor,
+    make_ema,
+    sample_truncated_geometric,
+    separate_weight_decayable_params
 )
 
-from x_mlps_pytorch import AttnResidualNormedMLP
-from mean_conc_beta import Beta
+# constants
 
-# functions
+ENV_NAME = 'LunarLander-v3'
+DIM_STATE = 8
+DIM_ACTION = 2
+LANDING_GOAL = (0., 0., 0., 0., 0., 0., 1., 1.)  # x, y, vx, vy, angle, ang_vel, left_leg, right_leg
+
+# helpers
 
 def exists(v):
     return v is not None
 
-def default(v, d):
-    return v if exists(v) else d
+def get_device(cpu: bool) -> torch.device:
+    if not cpu and torch.cuda.is_available():
+        return torch.device('cuda')
+    if not cpu and torch.backends.mps.is_available():
+        return torch.device('mps')
+    return torch.device('cpu')
 
-def divisible_by(num, den):
-    return (num % den) == 0
+def sample_randint_upto(upper: Tensor) -> Tensor:
+    # uniform integer in [0, upper - 1] per element (upper >= 1)
+    return (torch.rand(upper.shape, device = upper.device) * upper.float()).floor().long().clamp(max = upper - 1)
+
+def make_adamw(modules, lr: float, weight_decay: float) -> AdamW | None:
+    wd_params, no_wd_params = separate_weight_decayable_params(modules)
+    groups = [
+        dict(params = params, weight_decay = wd)
+        for params, wd in ((wd_params, weight_decay), (no_wd_params, 0.))
+        if params
+    ]
+    return AdamW(groups, lr = lr) if groups else None
+
+def clip_and_step(optimizer: AdamW | None, max_grad_norm: float):
+    if not exists(optimizer):
+        return
+    params = [p for group in optimizer.param_groups for p in group['params']]
+    clip_grad_norm_(params, max_grad_norm)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none = True)
+
+# episode replay buffer (stores T + 1 states including terminal landing states)
+
+class EpisodeReplayBuffer:
+    def __init__(
+        self,
+        max_episodes: int = 1024,
+        max_len: int = 501,
+        dim_state: int = DIM_STATE,
+        dim_action: int = DIM_ACTION,
+        recent_eps: int = 64,
+        device: str | torch.device = 'cpu'
+    ):
+        self.max_episodes = max_episodes
+        self.max_len = max_len
+        self.recent_eps = recent_eps
+        self.device = torch.device(device)
+        self.states = torch.zeros((max_episodes, max_len, dim_state), dtype = torch.float32, device = self.device)
+        self.actions = torch.zeros((max_episodes, max_len - 1, dim_action), dtype = torch.float32, device = self.device)
+        self.lens = torch.zeros((max_episodes,), dtype = torch.long, device = self.device)
+        self.ptr = 0
+        self.size = 0
+
+    def add_episode(self, states_np: np.ndarray, actions_np: np.ndarray):
+        length = min(len(actions_np), self.max_len - 1)
+        if length < 2:
+            return
+
+        idx = self.ptr
+        self.states[idx].zero_()
+        self.actions[idx].zero_()
+        self.states[idx, :length + 1] = torch.as_tensor(states_np[:length + 1], dtype = torch.float32, device = self.device)
+        self.actions[idx, :length] = torch.as_tensor(actions_np[:length], dtype = torch.float32, device = self.device)
+        self.lens[idx] = length
+        self.ptr = (self.ptr + 1) % self.max_episodes
+        self.size = min(self.size + 1, self.max_episodes)
+
+    def _sample_episodes(self, batch_size: int, recent_frac: float = 0.) -> Tensor:
+        if recent_frac <= 0. or self.size <= self.recent_eps:
+            return torch.randint(0, self.size, (batch_size,), device = self.device)
+
+        n_recent = int(round(batch_size * recent_frac))
+        offsets = torch.randint(1, min(self.recent_eps, self.size) + 1, (n_recent,), device = self.device)
+        ep_recent = (self.ptr - offsets) % self.size
+        ep_uniform = torch.randint(0, self.size, (batch_size - n_recent,), device = self.device)
+        return cat((ep_recent, ep_uniform), dim = 0)
+
+    def sample_crl_batch(self, batch_size: int, discount: float = 0.99, recent_frac: float = 0.):
+        ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
+        lens = self.lens[ep_idx]
+        t = sample_randint_upto(lens)
+        delta = sample_truncated_geometric(lens - t, discount, device = self.device)
+        return self.states[ep_idx, t], self.actions[ep_idx, t], self.states[ep_idx, t + delta]
+
+    def sample_wm_sequence(self, batch_size: int, horizon: int = 8, discount: float = 0.99, recent_frac: float = 0.35):
+        ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
+        lens = self.lens[ep_idx]
+
+        t0_full = sample_randint_upto((lens - horizon).clamp(min = 0) + 1)
+        t0_any = sample_randint_upto(lens)
+        t0 = torch.where(torch.rand(batch_size, device = self.device) < 0.25, t0_any, t0_full)
+
+        offsets = rearrange(arange(horizon + 1, device = self.device), 'k -> 1 k')
+        t0_col = rearrange(t0, 'b -> b 1')
+        lens_col = rearrange(lens, 'b -> b 1')
+
+        t_seq_raw = t0_col + offsets
+        t_seq = t_seq_raw.minimum(lens_col)
+        t_act = (t0_col + offsets[:, :-1]).minimum((lens_col - 1).clamp(min = 0))
+
+        valid_wm = t_seq_raw[:, 1:] <= lens_col
+
+        # single geometric future goal per trajectory (exact memoryless property across all k < delta)
+
+        delta = sample_truncated_geometric(lens - t0, discount, device = self.device)
+        fut_t = t0 + delta
+        valid_crl = t_seq_raw[:, 1:] < rearrange(fut_t, 'b -> b 1')
+
+        ep_col = rearrange(ep_idx, 'b -> b 1')
+        return self.states[ep_col, t_seq], self.actions[ep_col, t_act], self.states[ep_idx, fut_t], valid_wm, valid_crl
+
+    def sample_states(self, batch_size: int, recent_frac: float = 0.) -> Tensor:
+        ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
+        t = sample_randint_upto(self.lens[ep_idx] + 1)
+        return self.states[ep_idx, t]
+
+# vectorized rollout collector
+
+class VectorizedCollector:
+    def __init__(
+        self,
+        num_envs: int,
+        max_timesteps: int,
+        target_goal: Tensor,
+        replay_buffer: EpisodeReplayBuffer,
+        explore_random_goal_prob: float,
+        seed: int
+    ):
+        self.num_envs = num_envs
+        self.target_goal = target_goal
+        self.device = target_goal.device
+        self.replay_buffer = replay_buffer
+        self.explore_random_goal_prob = explore_random_goal_prob
+
+        self.envs = gym.make_vec(ENV_NAME, num_envs = num_envs, vectorization_mode = 'sync', continuous = True, max_episode_steps = max_timesteps)
+        self.obs, _ = self.envs.reset(seed = seed * 1000 + 7)
+
+        self.ep_states = [[self.obs[i].copy()] for i in range(num_envs)]
+        self.ep_actions = [[] for _ in range(num_envs)]
+        self.ep_returns = np.zeros(num_envs, dtype = np.float64)
+        self.ep_goals = [target_goal.clone() for _ in range(num_envs)]
+        self.prev_done = np.zeros(num_envs, dtype = bool)
+
+        self.env_steps = 0
+        self.total_eps = 0
+        self.recent_returns = deque(maxlen = 50)
+
+    def _sample_goal(self) -> Tensor:
+        if self.replay_buffer.size > 8 and np.random.rand() < self.explore_random_goal_prob:
+            return self.replay_buffer.sample_states(1)[0]
+        return self.target_goal.clone()
+
+    @torch.no_grad()
+    def collect(self, act_fn, num_vec_steps: int, *, random_actions: bool = False):
+        for _ in range(num_vec_steps):
+            if random_actions:
+                actions_np = np.random.uniform(-1., 1., size = (self.num_envs, DIM_ACTION)).astype(np.float32)
+            else:
+                s_t = torch.as_tensor(self.obs, dtype = torch.float32, device = self.device)
+                g_t = stack(self.ep_goals, dim = 0)
+                actions_np = act_fn(s_t, g_t, deterministic = False).cpu().numpy()
+
+            next_obs, rew, term, trunc, _ = self.envs.step(actions_np)
+            done = term | trunc
+
+            for i in range(self.num_envs):
+                if self.prev_done[i]:
+                    self.ep_states[i] = [next_obs[i].copy()]
+                    self.ep_actions[i] = []
+                    self.ep_returns[i] = 0.
+                    self.ep_goals[i] = self._sample_goal()
+                    continue
+
+                self.ep_actions[i].append(actions_np[i].copy())
+                self.ep_states[i].append(next_obs[i].copy())
+                self.ep_returns[i] += float(rew[i])
+                self.env_steps += 1
+
+                if done[i]:
+                    self.replay_buffer.add_episode(np.asarray(self.ep_states[i]), np.asarray(self.ep_actions[i]))
+                    self.recent_returns.append(self.ep_returns[i])
+                    self.total_eps += 1
+
+            self.prev_done = done.copy()
+            self.obs = next_obs
+
+    def close(self):
+        self.envs.close()
+
+# evaluation and video recording
+
+@torch.no_grad()
+def evaluate(
+    act_fn,
+    target_goal: Tensor,
+    *,
+    num_episodes: int = 24,
+    max_timesteps: int = 500,
+    seed: int = 10_000
+) -> dict:
+    envs = gym.make_vec(ENV_NAME, num_envs = num_episodes, vectorization_mode = 'sync', continuous = True, max_episode_steps = max_timesteps)
+    obs, _ = envs.reset(seed = seed)
+    g_batch = repeat(target_goal, 'd -> b d', b = num_episodes)
+
+    finished = np.zeros(num_episodes, dtype = bool)
+    returns = np.zeros(num_episodes, dtype = np.float64)
+    lengths = np.zeros(num_episodes, dtype = np.int64)
+
+    for _ in range(max_timesteps):
+        if finished.all():
+            break
+
+        s_t = torch.as_tensor(obs, dtype = torch.float32, device = target_goal.device)
+        actions = act_fn(s_t, g_batch, deterministic = True).cpu().numpy()
+        obs, rew, term, trunc, _ = envs.step(actions)
+
+        active = ~finished
+        returns[active] += rew[active]
+        lengths[active] += 1
+        finished |= (term | trunc)
+
+    envs.close()
+    return dict(
+        mean_return = float(np.mean(returns)),
+        std_return = float(np.std(returns)),
+        land_200 = float(np.mean(returns >= 200.)),
+        land_100 = float(np.mean(returns >= 100.)),
+        mean_len = float(np.mean(lengths))
+    )
+
+@torch.no_grad()
+def record_episodes(
+    act_fn,
+    target_goal: Tensor,
+    video_folder: Path,
+    *,
+    num_episodes: int = 4,
+    max_timesteps: int = 500,
+    seed_base: int = 20_000
+):
+    import imageio.v2 as imageio
+
+    video_folder.mkdir(parents = True, exist_ok = True)
+    saved = []
+
+    for i in range(num_episodes):
+        env = gym.make(ENV_NAME, continuous = True, render_mode = 'rgb_array', max_episode_steps = max_timesteps)
+        obs, _ = env.reset(seed = seed_base + i)
+        frames = [env.render()]
+        ep_ret = 0.
+
+        for _ in range(max_timesteps):
+            s_t = torch.as_tensor(obs, dtype = torch.float32, device = target_goal.device)
+            action = act_fn(s_t, target_goal, deterministic = True).cpu().numpy()
+            obs, r, term, trunc, _ = env.step(action)
+            ep_ret += float(r)
+            frames.append(env.render())
+            if term or trunc:
+                break
+
+        env.close()
+        out_path = video_folder / f'lunar_ep{i + 1:02d}_ret_{ep_ret:+.0f}.mp4'
+        imageio.mimsave(out_path, frames, fps = 30, macro_block_size = None)
+        saved.append((out_path, ep_ret))
+
+    return saved
 
 # main
 
 def main(
-    num_episodes = 2000,
-    max_timesteps = 500,
-    num_episodes_before_learn = 8,
-    learn_every_eps = 4,
-    buffer_size = 512,
-    video_folder = './recordings_continuous',
-    render_every_eps = 150,
-    dim_contrastive_embed = 64,
-    cl_train_steps = 100,
-    cl_batch_size = 64,
-    actor_num_train_steps = 50,
-    actor_batch_size = 64,
-    critic_learning_rate = 3e-4,
-    actor_learning_rate = 3e-4,
-    actor_dim = 256,
-    actor_depth = 4,
-    critic_dim = 256,
-    critic_depth = 4,
-    goal_dim = 256,
-    goal_depth = 4,
-    num_streams = 1,
-    use_rmsnorm = True,
-    weight_decay = 1e-4,
-    max_grad_norm = 0.5,
-    repetition_factor = 1,
-    use_sigmoid = False,
-    sigmoid_bias = 0.,
-    use_euclidean = True,
-    symmetric = False,
-    lse_reg_weight = 0.1,
-    action_repr = 'sampled',   # 'sampled' | 'raw_params' | 'transformed' - condition the critic on the mean-conc-beta action distribution parameters
-    discount = 0.99,
-    exploration_random_goal_prob = 0.05,
-    exploration_sample_from_buffer_prob = 0.5,
-    action_entropy_loss_weight = 0.005,
-    action_chunk_size = 1,
-    action_distr = None,               # supply any callable module mapping raw params to a torch distribution, e.g. mean-conc-beta
-    action_param_dim = 2,
-    beta_pos_fn = 'softplus',
-    beta_max_unimodal_floor = 50.,
-    beta_squash_fn = 'leaky_tanh',
-    beta_detach_entropy_mean = True,
-    factorized_critic = False,
-    factorized_norm = 'none',
-    tucker_critic = False,
-    tucker_dim = 32,
-    tucker_block = 0,
-    save_checkpoint_every = 200,
-    checkpoint_folder = './checkpoints-lunar-continuous',
-    reward_json_path = './lunar_continuous_rewards.json',
-    replay_buffer_folder = None,
-    cpu = False,
-    seed = 0
+    model_based: bool = True,
+    horizon: int = 8,
+    wm_horizon: int = 8,
+    residual: bool = True,
+    recirc_op: str = 'film',
+    weight_mode: str = 'uniform',
+    step_decay: float = 0.85,
+    td_lambda: float = 0.85,
+    dim_hidden: int = 256,
+    dim_embed: int = 64,
+    depth: int = 3,
+    total_env_steps: int = 90_000,
+    max_timesteps: int = 500,
+    warmup_steps: int = 4_096,
+    pretrain_steps: int = 200,
+    num_envs: int = 16,
+    vec_steps_per_iter: int = 16,
+    repr_updates_per_iter: int = 12,
+    actor_updates_per_iter: int = 4,
+    batch_size: int = 256,
+    buffer_episodes: int = 1024,
+    recent_frac: float = 0.35,
+    recent_eps: int = 64,
+    discount: float = 0.99,
+    target_goal_prob: float = 0.5,
+    explore_random_goal_prob: float = 0.10,
+    lr: float = 3e-4,
+    wm_weight_decay: float = 1e-2,
+    weight_decay: float = 1e-4,
+    wm_loss_weight: float = 30.,
+    wm_loss_decay: float = 0.8,
+    wm_state_noise: float = 0.005,
+    rollout_crl_weight: float = 1.,
+    detach_wm_start: bool = True,
+    ema_decay: float = 0.99,
+    actor_ema_decay: float = 0.98,
+    actor_entropy_weight: float = 0.05,
+    bptt_grad_decay: float = 1.,
+    imag_latent_noise: float = 0.,
+    median_grad_clip: bool = False,
+    max_grad_norm: float = 1.,
+    eval_every_steps: int = 10_000,
+    eval_episodes: int = 24,
+    target_return: float | None = None,
+    record_video: bool = True,
+    num_record_episodes: int = 4,
+    video_folder: str = './recordings_continuous',
+    checkpoint_folder: str = './checkpoints-lunar-continuous',
+    results_json_path: str = './lunar_continuous_results.json',
+    cpu: bool = True,
+    num_threads: int = 2,
+    seed: int = 0
 ):
+    if cpu and num_threads > 0:
+        torch.set_num_threads(num_threads)
+
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    assert not (use_sigmoid and lse_reg_weight > 0.), 'lse_reg_weight requires infonce'
-    assert not (factorized_critic and use_euclidean), 'factorized trilinear critic requires dot-product similarity (use_euclidean=False)'
-    assert not (tucker_critic and use_euclidean), 'Tucker critic requires dot-product similarity (use_euclidean=False)'
-    assert sum((factorized_critic, tucker_critic)) <= 1, 'choose one critic structure'
-    assert not (tucker_critic and tucker_block > 0) or divisible_by(tucker_dim, tucker_block), 'tucker_dim must divide into blocks'
+    device = get_device(cpu)
+    target_goal = tensor(LANDING_GOAL, dtype = torch.float32, device = device)
+    replay_buffer = EpisodeReplayBuffer(max_episodes = buffer_episodes, max_len = max_timesteps + 1, recent_eps = recent_eps, device = device)
 
-    replay_buffer_folder = default(replay_buffer_folder, f'./replay-lunar-continuous-chunk{action_chunk_size}')
+    ckpt_dir = Path(checkpoint_folder)
+    ckpt_dir.mkdir(parents = True, exist_ok = True)
 
-    # folders
+    # models and optimizers
 
-    os.makedirs(video_folder, exist_ok = True)
-    os.makedirs(checkpoint_folder, exist_ok = True)
+    crl = LatentRolloutContrastiveRL(
+        dim_state = DIM_STATE,
+        dim_action = DIM_ACTION,
+        model_based = model_based,
+        horizon = horizon,
+        dim_hidden = dim_hidden,
+        dim_embed = dim_embed,
+        depth = depth,
+        residual = residual,
+        recirc_op = recirc_op,
+        ema_decay = ema_decay,
+        wm_loss_weight = wm_loss_weight,
+        wm_loss_decay = wm_loss_decay,
+        wm_state_noise = wm_state_noise,
+        rollout_crl_weight = rollout_crl_weight,
+        detach_wm_start = detach_wm_start,
+        actor_entropy_weight = actor_entropy_weight,
+        bptt_grad_decay = bptt_grad_decay,
+        imag_latent_noise = imag_latent_noise,
+        median_grad_clip = median_grad_clip
+    ).to(device)
 
-    # env
+    actor = MeanConcBetaActor(crl.actor_input_dim, DIM_ACTION, dim_hidden = dim_hidden, depth = depth).to(device)
+    ema_actor = make_ema(actor, actor_ema_decay).to(device)
 
-    record_video = exists(render_every_eps) and int(render_every_eps) > 0
-    render_mode = 'rgb_array' if record_video else None
+    repr_opt = make_adamw(crl.encoder_and_critic_modules(), lr = lr, weight_decay = weight_decay)
+    dyn_opt = make_adamw(crl.dynamics_modules(), lr = lr, weight_decay = wm_weight_decay)
+    actor_opt = make_adamw(actor, lr = lr, weight_decay = weight_decay)
 
-    env = gym.make('LunarLander-v3', continuous = True, render_mode = render_mode)
+    def act_with(policy):
+        def _act(state: Tensor, goal: Tensor, *, deterministic: bool = True) -> Tensor:
+            with temp_eval(crl), temp_eval(policy):
+                return crl.act(policy, state, goal, deterministic = deterministic)
+        return _act
 
-    if record_video:
-        env = gym.wrappers.RecordVideo(
-            env,
-            video_folder = video_folder,
-            episode_trigger = lambda ep: divisible_by(ep, int(render_every_eps)),
-            name_prefix = f'lunar-cont-c{action_chunk_size}'
-        )
+    online_act = act_with(actor)
+    eval_act = act_with(ema_actor.ema_model)
 
-    dim_state = 8
-    dim_goal = 8
-    dim_action = 2
+    def update_representation(num_updates: int):
+        if num_updates <= 0:
+            return 0., 0., 0.
 
-    assert action_repr == 'sampled' or action_chunk_size == 1, \
-        'critic action-distribution conditioning is only supported for chunk size 1'
+        crl.train()
+        last = None
 
-    # action adapter - maps raw actor outputs to the action representation the critic consumes
+        for _ in range(num_updates):
+            s_b, a_b, g_b = replay_buffer.sample_crl_batch(batch_size, discount = discount, recent_frac = recent_frac * 0.5)
 
-    if not exists(action_distr):
-        action_distr = Beta(
-            pos_fn = beta_pos_fn,
-            max_unimodal_floor = beta_max_unimodal_floor,
-            squash_fn = beta_squash_fn,
-            detach_entropy_mean = beta_detach_entropy_mean
-        )
+            if model_based:
+                seq_s, seq_a, g_fut, v_wm, v_crl = replay_buffer.sample_wm_sequence(
+                    batch_size, horizon = wm_horizon, discount = discount, recent_frac = recent_frac
+                )
+                losses = crl.representation_loss(s_b, g_b, seq_s, seq_a, g_fut, valid_wm = v_wm, valid_crl = v_crl)
+            else:
+                losses = crl.representation_loss(s_b, g_b, past_action = a_b)
 
-    action_adapter = MeanConcBetaActionAdapter(
-        action_distr,
-        dim_action = dim_action,
-        action_repr = action_repr,
-        chunk_size = action_chunk_size,
-        param_dim = action_param_dim
-    )
+            losses.total.backward()
+            clip_and_step(repr_opt, max_grad_norm)
+            clip_and_step(dyn_opt, max_grad_norm)
+            crl.update_ema()
+            last = losses
 
-    # replay buffer - always stores per-step actions, the critic trainer assembles the chunk
+        return float(last.crl), float(last.wm), float(last.rollout_crl)
 
-    stored_action_dim = dim_action if action_repr == 'sampled' else action_adapter.dim
+    def update_actor(num_updates: int):
+        if num_updates <= 0:
+            return 0., 0., 0.
 
-    replay_buffer = ReplayBuffer(
-        replay_buffer_folder,
-        max_episodes = buffer_size,
-        max_timesteps = max_timesteps + 1,
-        fields = dict(
-            state = ('float', dim_state),
-            reward = ('float', 1),
-            action = ('float', stored_action_dim)
-        ),
-        circular = True,
-        overwrite = True
-    )
+        actor.train()
+        target_batch = repeat(target_goal, 'd -> b d', b = batch_size)
+        last = None
 
-    # models
+        for _ in range(num_updates):
+            s_0 = replay_buffer.sample_states(batch_size, recent_frac = recent_frac)
+            g_rand = replay_buffer.sample_states(batch_size, recent_frac = 0.)
+            use_target = torch.rand((batch_size, 1), device = device) < target_goal_prob
+            g_b = torch.where(use_target, target_batch, g_rand)
 
-    actor_encoder = AttnResidualNormedMLP(
-        dim_in = dim_state + dim_goal,
-        dim = actor_dim,
-        depth = actor_depth,
-        dim_out = action_adapter.actor_dim,
-        use_rmsnorm = use_rmsnorm,
-        num_streams = num_streams
-    )
-
-    critic_embed_dim = tucker_dim * (tucker_block if tucker_block > 0 else tucker_dim) if tucker_critic else dim_contrastive_embed
-
-    if tucker_critic and tucker_block > 0:
-        critic_encoder = BlockDiagonalTuckerActionEncoder(
-            state_encoder = AttnResidualNormedMLP(
-                dim_in = dim_state,
-                dim = critic_dim,
-                depth = critic_depth,
-                dim_out = tucker_dim,
-                use_rmsnorm = use_rmsnorm,
-                num_streams = num_streams
-            ),
-            action_encoder = AttnResidualNormedMLP(
-                dim_in = action_adapter.dim,
-                dim = critic_dim,
-                depth = critic_depth,
-                dim_out = tucker_dim,
-                use_rmsnorm = use_rmsnorm,
-                num_streams = num_streams
-            ),
-            dim_state = dim_state,
-            dim_action = action_adapter.dim,
-            block_size = tucker_block,
-            dim_embed = tucker_dim
-        )
-    elif tucker_critic:
-        critic_encoder = TuckerActionEncoder(
-            state_encoder = AttnResidualNormedMLP(
-                dim_in = dim_state,
-                dim = critic_dim,
-                depth = critic_depth,
-                dim_out = tucker_dim,
-                use_rmsnorm = use_rmsnorm,
-                num_streams = num_streams
-            ),
-            action_encoder = AttnResidualNormedMLP(
-                dim_in = action_adapter.dim,
-                dim = critic_dim,
-                depth = critic_depth,
-                dim_out = tucker_dim,
-                use_rmsnorm = use_rmsnorm,
-                num_streams = num_streams
-            ),
-            dim_state = dim_state,
-            dim_action = action_adapter.dim
-        )
-    elif factorized_critic:
-        critic_encoder = FactorizedActionEncoder(
-            state_encoder = AttnResidualNormedMLP(
-                dim_in = dim_state,
-                dim = critic_dim,
-                depth = critic_depth,
-                dim_out = dim_contrastive_embed,
-                use_rmsnorm = use_rmsnorm,
-                num_streams = num_streams
-            ),
-            action_encoder = AttnResidualNormedMLP(
-                dim_in = action_adapter.dim,
-                dim = critic_dim,
-                depth = critic_depth,
-                dim_out = dim_contrastive_embed,
-                use_rmsnorm = use_rmsnorm,
-                num_streams = num_streams
-            ),
-            dim_state = dim_state,
-            dim_action = action_adapter.dim,
-            dim_embed = dim_contrastive_embed,
-            norm = factorized_norm
-        )
-    else:
-        critic_encoder = AttnResidualNormedMLP(
-            dim_in = dim_state + action_adapter.dim,
-            dim = critic_dim,
-            depth = critic_depth,
-            dim_out = dim_contrastive_embed,
-            use_rmsnorm = use_rmsnorm,
-            num_streams = num_streams
-        )
-
-    goal_encoder = AttnResidualNormedMLP(
-        dim_in = dim_goal,
-        dim = goal_dim,
-        depth = goal_depth,
-        dim_out = critic_embed_dim,
-        use_rmsnorm = use_rmsnorm,
-        num_streams = num_streams
-    )
-
-    # contrastive learning module
-
-    if use_sigmoid:
-        contrastive_learn = SigmoidContrastiveLearning(
-            bias = sigmoid_bias,
-            l2norm_embed = False,
-            learned_scale = False,
-            use_euclidean = use_euclidean,
-        )
-    else:
-        contrastive_learn = ContrastiveLearning(
-            l2norm_embed = False,
-            learned_temp = False,
-            use_euclidean = use_euclidean,
-            symmetric = symmetric,
-            lse_reg_weight = lse_reg_weight,
-        )
-
-    # trainers
-
-    critic_trainer = ContrastiveRLTrainer(
-        critic_encoder,
-        goal_encoder,
-        batch_size = cl_batch_size,
-        learning_rate = critic_learning_rate,
-        weight_decay = weight_decay,
-        max_grad_norm = max_grad_norm,
-        repetition_factor = repetition_factor,
-        discount = discount,
-        action_chunk_size = action_chunk_size,
-        cpu = cpu,
-        contrastive_learn = contrastive_learn
-    )
-
-    actor_trainer = ActorTrainer(
-        actor_encoder,
-        critic_encoder,
-        goal_encoder,
-        batch_size = actor_batch_size,
-        learning_rate = actor_learning_rate,
-        weight_decay = weight_decay,
-        max_grad_norm = max_grad_norm,
-        cpu = cpu,
-        contrastive_learn = contrastive_learn,
-        action_entropy_loss_weight = action_entropy_loss_weight,
-        normalize_q_values = True,
-        target_goal_prob = 0.5,
-        action_adapter = action_adapter
-    )
-
-    device = actor_trainer.device
-
-    # landing pad target goal: at coordinates (0, 0), zero velocity/angle, and legs touching (1, 1)
-
-    base_actor_goal = tensor([0., 0., 0., 0., 0., 0., 1., 1.], device = device)
-
-    # tracking
-
-    def state_to_actor_state(s):
-        return from_numpy(s).to(device)
-
-    rolling_reward = deque(maxlen = 100)
-    all_rewards = []
-    all_lengths = []
-    best_reward = float('-inf')
-
-    for eps in range(num_episodes):
-
-        state, _ = env.reset()
-
-        cum_reward = 0.
-        eps_steps = 0
-
-        is_exploring = torch.rand((), device = device) < exploration_random_goal_prob
-
-        eps_goal = base_actor_goal
-
-        if is_exploring:
-            eps_goal = sample_random_state(
-                replay_buffer,
-                env,
-                exploration_sample_from_buffer_prob
-            ).to(device)
-
-        states = []
-        actions = []
-
-        while eps_steps < max_timesteps:
-
-            actor_state = state_to_actor_state(state)
-
-            with torch.no_grad():
-                action_logits = actor_encoder(torch.cat((actor_state, eps_goal), dim = -1))
-                action_chunk = action_adapter.sample(action_logits).cpu().numpy()
-
-                action_stored = None
-                if action_repr != 'sampled':
-                    action_stored = action_adapter.to_critic(action_logits).detach().cpu().numpy()
-
-            # open loop - execute the whole predicted chunk before replanning
-
-            for action in action_chunk:
-                next_state, reward, terminated, truncated, _ = env.step(action)
-
-                done = terminated or truncated
-
-                cum_reward += reward
-                eps_steps += 1
-
-                states.append(state)
-                actions.append(action if action_repr == 'sampled' else action_stored)
-
-                state = next_state
-
-                if done or eps_steps >= max_timesteps:
-                    break
-
-            if done:
-                break
-
-        # rename video if recorded
-
-        if record_video and env.recording:
-            old_vid = os.path.join(video_folder, f'lunar-cont-c{action_chunk_size}-episode-{env.episode_id}.mp4')
-            env.stop_recording()
-            if os.path.exists(old_vid):
-                new_vid = os.path.join(video_folder, f'lunar-cont-c{action_chunk_size}-ep{eps + 1:04d}-rew{cum_reward:+.1f}.mp4')
-                os.rename(old_vid, new_vid)
-
-        # store episode
-
-        if len(states) >= 2:
-            replay_buffer.store_episode(
-                state = states,
-                reward = [1.] * len(states),
-                action = actions
+            out = crl.actor_loss(
+                actor,
+                s_0,
+                g_b,
+                horizon = horizon,
+                weight_mode = weight_mode,
+                step_decay = step_decay,
+                td_lambda = td_lambda
             )
 
-        rolling_reward.append(cum_reward)
-        all_rewards.append(cum_reward)
-        all_lengths.append(eps_steps)
+            out.loss.backward()
+            clip_and_step(actor_opt, max_grad_norm)
+            ema_actor.update()
+            last = out
 
-        # train the critic and actor
+        return float(last.dist_first), float(last.dist_last), float(last.entropy)
 
-        if (eps + 1) >= num_episodes_before_learn and divisible_by(eps + 1, learn_every_eps):
+    # warmup and pretraining
 
-            data = replay_buffer.get_all_data(
-                fields = ['state', 'action'],
-                meta_fields = ['episode_lens']
-            )
+    collector = VectorizedCollector(num_envs, max_timesteps, target_goal, replay_buffer, explore_random_goal_prob, seed)
+    t0 = time.time()
 
-            trajectories = data['state']
-            episode_lens = data['episode_lens']
+    while replay_buffer.size < 16 or collector.env_steps < warmup_steps:
+        collector.collect(online_act, max(16, warmup_steps // (4 * num_envs)), random_actions = True)
 
-            critic_trainer(
-                trajectories,
-                cl_train_steps,
-                lens = episode_lens,
-                actions = data['action'],
-                pbar = False
-            )
+    update_representation(pretrain_steps)
 
-            actor_trainer(
-                trajectories,
-                actor_num_train_steps,
-                lens = episode_lens,
-                target_goals = base_actor_goal,
-                pbar = False
-            )
+    # training loop
 
-        avg_reward = sum(rolling_reward) / len(rolling_reward)
+    history = []
+    best_eval = float('-inf')
+    next_eval = eval_every_steps
+    best_ckpt_path = ckpt_dir / 'best.pt'
+    mode_tag = f'recirc-H{horizon}' if model_based else 'model-free'
 
-        if divisible_by(eps + 1, 10) or (eps + 1) == 1:
-            print(f'episode {eps + 1:4d} | reward: {cum_reward:6.1f} | avg reward (last 100): {avg_reward:6.1f} | steps: {eps_steps}', flush = True)
+    while collector.env_steps < total_env_steps:
+        collector.collect(online_act, vec_steps_per_iter)
+        crl_loss, wm_loss, rcrl_loss = update_representation(repr_updates_per_iter)
+        d1, dH, ent = update_actor(actor_updates_per_iter)
 
-        if len(rolling_reward) >= 20 and avg_reward > best_reward:
-            best_reward = avg_reward
-            torch.save(actor_encoder.state_dict(), f'{checkpoint_folder}/actor-best.pt')
+        if collector.env_steps < next_eval and collector.env_steps < total_env_steps:
+            continue
 
-        if divisible_by(eps + 1, 50):
-            with open(reward_json_path, 'w') as f:
-                json.dump(dict(rewards = all_rewards, lengths = all_lengths), f)
+        ev = evaluate(eval_act, target_goal, num_episodes = eval_episodes, max_timesteps = max_timesteps)
+        row = dict(
+            env_steps = collector.env_steps,
+            episodes = collector.total_eps,
+            elapsed_sec = round(time.time() - t0, 1),
+            train50 = float(np.mean(collector.recent_returns)) if collector.recent_returns else 0.,
+            crl_loss = crl_loss,
+            wm_loss = wm_loss,
+            rollout_crl = rcrl_loss,
+            dist_first = d1,
+            dist_last = dH,
+            entropy = ent,
+            **ev
+        )
+        history.append(row)
 
-        if divisible_by(eps + 1, save_checkpoint_every):
-            torch.save(actor_encoder.state_dict(), f'{checkpoint_folder}/actor-{eps + 1}.pt')
+        print(
+            f'[{mode_tag}] steps {collector.env_steps:6d} (ep {collector.total_eps:3d}, {row["elapsed_sec"]:5.1f}s) | '
+            f'eval {ev["mean_return"]:+6.1f} ± {ev["std_return"]:5.1f} '
+            f'(200+: {ev["land_200"] * 100:3.0f}%, 100+: {ev["land_100"] * 100:3.0f}%, len: {ev["mean_len"]:3.0f}) | '
+            f'crl {crl_loss:.2f} wm {wm_loss:.4f} d {d1:.2f}->{dH:.2f}',
+            flush = True
+        )
 
-    # save final
+        if ev['mean_return'] >= best_eval:
+            best_eval = ev['mean_return']
+            torch.save(dict(actor = ema_actor.ema_model.state_dict(), crl = crl.state_dict()), best_ckpt_path)
 
-    torch.save(actor_encoder.state_dict(), f'{checkpoint_folder}/actor-final.pt')
+        if exists(target_return) and ev['mean_return'] >= target_return:
+            print(f'reached target eval return {ev["mean_return"]:.1f} >= {target_return:.1f}, stopping early', flush = True)
+            break
 
-    with open(reward_json_path, 'w') as f:
-        json.dump(dict(rewards = all_rewards, lengths = all_lengths), f)
+        while next_eval <= collector.env_steps:
+            next_eval += eval_every_steps
 
-    env.close()
+    collector.close()
 
-# fire
+    # save summary and record converged videos
+
+    summary = dict(
+        model_based = model_based,
+        horizon = horizon,
+        wm_horizon = wm_horizon,
+        residual = residual,
+        recirc_op = recirc_op,
+        weight_mode = weight_mode,
+        seed = seed,
+        peak_eval = max(r['mean_return'] for r in history),
+        final_eval = history[-1]['mean_return'],
+        auc_eval = float(np.mean([r['mean_return'] for r in history])),
+        peak_land_200 = max(r['land_200'] for r in history),
+        history = history
+    )
+
+    with open(results_json_path, 'w') as f:
+        json.dump(summary, f, indent = 2)
+
+    if record_video and num_record_episodes > 0 and best_ckpt_path.exists():
+        ckpt = torch.load(best_ckpt_path, map_location = device, weights_only = True)
+        ema_actor.ema_model.load_state_dict(ckpt['actor'])
+        crl.load_state_dict(ckpt['crl'])
+
+        saved = record_episodes(eval_act, target_goal, Path(video_folder), num_episodes = num_record_episodes, max_timesteps = max_timesteps)
+        print('recorded videos: ' + ', '.join(f'{p.name} ({r:+.1f})' for p, r in saved), flush = True)
+
+    return summary
 
 if __name__ == '__main__':
     Fire(main)

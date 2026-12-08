@@ -1,4 +1,5 @@
 from contrastive_rl_pytorch.contrastive_rl import (
+    BaseContrastiveLearning,
     ContrastiveLearning,
     SigmoidContrastiveLearning,
     TemporalDistanceLearning,
@@ -36,9 +37,28 @@ from contrastive_rl_pytorch.c_slerp import (
     c_slerp_plan
 )
 
+from contrastive_rl_pytorch.latent_world_model import (
+    FiLM,
+    ActionRecirculate,
+    MeanConcBetaActor,
+    RecirculatingLatentEncoder,
+    ReprLosses,
+    ActorLossOutput,
+    LatentRolloutContrastiveRL,
+    STEP_WEIGHT_MODES,
+    calc_step_weights,
+    fast_pairwise_euclidean,
+    pair_goal_distance,
+    parallel_contrastive_loss,
+    make_ema,
+    separate_weight_decayable_params
+)
+
 __all__ = [
+    'BaseContrastiveLearning',
     'ContrastiveLearning',
     'SigmoidContrastiveLearning',
+    'TemporalDistanceLearning',
     'ContrastiveWrapper',
     'ContrastiveRewardOutput',
     'contrastive_distance_rewards',
@@ -57,9 +77,22 @@ __all__ = [
     'ActionAdapter',
     'CategoricalActionAdapter',
     'MeanConcBetaActionAdapter',
-    'TemporalDistanceLearning',
     'CSlerpPlan',
     'c_slerp_plan',
+    'FiLM',
+    'ActionRecirculate',
+    'MeanConcBetaActor',
+    'RecirculatingLatentEncoder',
+    'ReprLosses',
+    'ActorLossOutput',
+    'LatentRolloutContrastiveRL',
+    'STEP_WEIGHT_MODES',
+    'calc_step_weights',
+    'fast_pairwise_euclidean',
+    'pair_goal_distance',
+    'parallel_contrastive_loss',
+    'make_ema',
+    'separate_weight_decayable_params',
     'calc_distance',
     'sample_random_state',
     'sample_truncated_geometric',

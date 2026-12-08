@@ -1,7 +1,9 @@
+import copy
 import pytest
 param = pytest.mark.parametrize
 
 import torch
+from torch import nn
 
 def exists(v):
     return v is not None
@@ -854,12 +856,6 @@ def test_world_model_planner_cem_and_c_slerp():
     continuous_plan = continuous_planner.plan(state, goal)
     assert continuous_plan.actions.shape == (2, action_dim)
     assert continuous_plan.latents.shape == (3, dim_embed)
-import copy
-import pytest
-import torch
-from torch import nn
-
-param = pytest.mark.parametrize
 
 
 def make_encoders(dim_state = 8, dim_action = 4, dim_embed = 32, extra = 0, seed = 0):
@@ -1098,3 +1094,106 @@ def test_temporal_distance_loss_with_extra_negatives():
     )
     assert loss.ndim == 0 and torch.isfinite(loss)
     loss.backward()
+
+
+@param('mode', ('uniform', 'terminal', 'exp_decay', 'exp_grow', 'linear_grow', 'linear_decay', 'td_lambda', 'u_shaped'))
+@param('horizon', (1, 4, 16))
+def test_step_weights(mode, horizon):
+    from contrastive_rl_pytorch import calc_step_weights
+
+    w = calc_step_weights(horizon, mode = mode, decay = 0.85, td_lambda = 0.85)
+    assert w.shape == (horizon,)
+    assert (w >= 0.).all()
+    assert torch.allclose(w.sum(), torch.tensor(1.), atol = 1e-6)
+
+
+@param('model_based', (False, True))
+@param('horizon', (8, 16))
+def test_model_free_and_model_based_crl(model_based, horizon):
+    from contrastive_rl_pytorch import LatentRolloutContrastiveRL, MeanConcBetaActor
+
+    batch, wm_horizon = 8, 4
+    dim_state, dim_action, dim_hidden, dim_embed = 8, 2, 32, 16
+
+    crl = LatentRolloutContrastiveRL(
+        dim_state = dim_state,
+        dim_action = dim_action,
+        model_based = model_based,
+        horizon = horizon,
+        dim_hidden = dim_hidden,
+        dim_embed = dim_embed,
+        depth = 3
+    )
+    actor = MeanConcBetaActor(crl.actor_input_dim, dim_action, dim_hidden = dim_hidden, depth = 2)
+
+    s = torch.randn(batch, dim_state)
+    a = torch.randn(batch, dim_action).clamp(-1., 1.)
+    g = torch.randn(batch, dim_state)
+    seq_s = torch.randn(batch, wm_horizon + 1, dim_state)
+    seq_a = torch.randn(batch, wm_horizon, dim_action).clamp(-1., 1.)
+    seq_g = torch.randn(batch, dim_state)
+
+    repr_losses = crl.representation_loss(s, g, seq_s, seq_a, seq_g, past_action = a)
+    repr_losses.total.backward()
+    crl.update_ema()
+
+    out = crl.actor_loss(actor, s, g)
+    out.loss.backward()
+
+    act = crl.act(actor, s[0], g[0], deterministic = True)
+
+    assert torch.isfinite(repr_losses.total) and torch.isfinite(out.loss)
+    assert out.distances.shape == (batch, horizon if model_based else 1)
+    assert act.shape == (dim_action,) and (act.abs() <= 1.).all()
+
+
+@param('residual', (True, False))
+@param('recirc_op', ('film', 'concat', 'gated_res', 'add'))
+@param('weight_mode', ('uniform', 'terminal', 'exp_decay', 'td_lambda'))
+@param('median_grad_clip', (False, True))
+def test_latent_rollout_contrastive_rl(residual, recirc_op, weight_mode, median_grad_clip):
+    from contrastive_rl_pytorch import LatentRolloutContrastiveRL, MeanConcBetaActor
+
+    batch, horizon, wm_horizon = 8, 4, 3
+    dim_state, dim_action, dim_hidden, dim_embed = 8, 2, 32, 16
+
+    crl = LatentRolloutContrastiveRL(
+        dim_state = dim_state,
+        dim_action = dim_action,
+        horizon = horizon,
+        dim_hidden = dim_hidden,
+        dim_embed = dim_embed,
+        depth = 3,
+        residual = residual,
+        recirc_op = recirc_op,
+        bptt_grad_decay = 0.9,
+        imag_latent_noise = 0.01,
+        median_grad_clip = median_grad_clip
+    )
+    actor = MeanConcBetaActor(crl.actor_input_dim, dim_action, dim_hidden = dim_hidden, depth = 2)
+
+    s = torch.randn(batch, dim_state)
+    g = torch.randn(batch, dim_state)
+    seq_s = torch.randn(batch, wm_horizon + 1, dim_state)
+    seq_a = torch.randn(batch, wm_horizon, dim_action).clamp(-1., 1.)
+    seq_g = torch.randn(batch, dim_state)
+    valid = torch.ones(batch, wm_horizon, dtype = torch.bool)
+
+    losses = crl.representation_loss(s, g, seq_s, seq_a, seq_g, valid_wm = valid, valid_crl = valid)
+    assert torch.isfinite(losses.total)
+    losses.total.backward()
+    crl.update_ema()
+
+    crl.zero_grad()
+    actor.zero_grad()
+    out = crl.actor_loss(actor, s, g, weight_mode = weight_mode)
+    assert torch.isfinite(out.loss)
+    assert out.distances.shape == (batch, horizon)
+    out.loss.backward()
+
+    actor_grad = sum(p.grad.norm().item() for p in actor.parameters() if p.grad is not None)
+    assert actor_grad > 0.
+
+    act = crl.act(actor, s[0], g[0], deterministic = True)
+    assert act.shape == (dim_action,) and (act.abs() <= 1.).all()
+
