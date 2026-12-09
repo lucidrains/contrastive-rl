@@ -11,6 +11,7 @@
 #   "imageio",
 #   "imageio-ffmpeg",
 #   "mani-skill==3.0.1",
+#   "mean-conc-beta>=0.2.1",
 #   "numpy",
 #   "pin",
 #   "sapien==3.0.3",
@@ -23,8 +24,9 @@
 # supermimic-pytorch = { path = "../supermimic-pytorch" }
 # ///
 
-# pusht-3d (maniskill panda stick) with sgs, direct crl goal distance off world-model embeds,
-# pure supermimic differentiable rollouts, and low-budget trust-region cem in imagination (no ppo)
+# pusht-3d (maniskill panda stick) with sgs + supermimic:
+# stage 1: dense crl goal-distance bootstrap + low-budget imagination cem (training sparse critic alongside)
+# stage 2: seamless switch to pure binary sparse reward supermimic with proximal ema trust region
 
 from __future__ import annotations
 
@@ -61,6 +63,7 @@ from torch.optim import AdamW
 
 from einops import einsum, rearrange, repeat
 from ema_pytorch import EMA
+from mean_conc_beta import leaky_tanh
 from torch_einops_utils import frozen, temp_eval
 from torch_einops_utils.shape import default, divisible_by, exists
 
@@ -348,6 +351,7 @@ LADDER_SIZE = 180
 NATIVE_BANK_SIZE = 40
 NUM_HELDOUT_TIERS = 24
 NUM_HELDOUT_NATIVE = 16
+NUM_HELDOUT_NATIVE_64 = 64
 
 def pick_index(rng, n, idx, is_eval):
     return (int(idx) % n) if is_eval else int(rng.integers(n))
@@ -878,11 +882,9 @@ class ParallelPushT3DPool:
             proc = ctx.Process(target = _pusht3d_worker, args = (c_conn, n_tr, self.eval_per_worker, max_steps, seed + w * 1_000))
             proc.start()
             c_conn.close()
+            assert p_conn.recv() == 'ready'
             self.conns.append(p_conn)
             self.procs.append(proc)
-
-        for conn in self.conns:
-            assert conn.recv() == 'ready'
 
     def _scatter(self, cmd: str, grouped: dict[int, list]):
         for w, items in grouped.items():
@@ -990,7 +992,7 @@ class GoalTanhActor(Module):
             x = cat(x, dim = -1)
         elif exists(goal):
             x = cat((x, goal), dim = -1)
-        return self.net(x).tanh()
+        return leaky_tanh(self.net(x))
 
 class WorldModelEmbedCRL(Module):
     # direct crl goal-distance critic & sparse success head projected off world-model embeds
@@ -1177,7 +1179,7 @@ class EpisodeReplayBuffer:
 
     def sample_success_batch(self, batch_size: int, pos_frac: float = 0.20, recent_frac: float = 0.40):
         succ_ids = torch.nonzero(self.ep_success[:self.size], as_tuple = True)[0]
-        if len(succ_ids) == 0:
+        if pos_frac <= 0. or len(succ_ids) == 0:
             ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
             t = sample_randint_upto(self.lens[ep_idx])
             return self.states[ep_idx, t], self.actions[ep_idx, t], self.ep_goals[ep_idx], self.terminals[ep_idx, t]
@@ -1213,13 +1215,45 @@ class EpisodeReplayBuffer:
             cat((ones(n_pos, device = self.device), self.terminals[neg_ep, neg_t], y_gm))
         )
 
-    def sample_imagination_starts(self, batch_size: int, recent_frac: float = 0.40, hindsight_goal_prob: float = 0.25, discount: float = 0.96):
-        ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
+    def sample_imagination_starts(
+        self,
+        batch_size: int,
+        recent_frac: float = 0.40,
+        hindsight_goal_prob: float = 0.25,
+        discount: float = 0.96,
+        fail_frac: float = 0.
+    ):
+        fail_ids = torch.nonzero(~self.ep_success[:self.size], as_tuple = True)[0]
+        if fail_frac > 0. and len(fail_ids) >= 4:
+            n_fail = int(round(batch_size * fail_frac))
+            ep_idx = cat((self._choice(fail_ids, n_fail), self._sample_episodes(batch_size - n_fail, recent_frac = recent_frac)))
+        else:
+            ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
+
         lens = self.lens[ep_idx]
         t = sample_randint_upto(lens)
-        g_hin = self.states[ep_idx, t + sample_truncated_geometric(lens - t, discount, device = self.device), :DIM_GOAL]
-        use_hin = torch.rand((batch_size, 1), device = self.device) < hindsight_goal_prob
-        return self.states[ep_idx, t], torch.where(use_hin, g_hin, self.ep_goals[ep_idx])
+        if hindsight_goal_prob > 0.:
+            g_hin = self.states[ep_idx, t + sample_truncated_geometric(lens - t, discount, device = self.device), :DIM_GOAL]
+            use_hin = torch.rand((batch_size, 1), device = self.device) < hindsight_goal_prob
+            goals = torch.where(use_hin, g_hin, self.ep_goals[ep_idx])
+        else:
+            goals = self.ep_goals[ep_idx]
+        return self.states[ep_idx, t], goals
+
+    def sample_success_states(self, batch_size: int, recent_frac: float = 0.50):
+        succ_ids = torch.nonzero(self.ep_success[:self.size], as_tuple = True)[0]
+        if len(succ_ids) == 0:
+            ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
+        elif recent_frac > 0. and self.size > self.recent_eps:
+            n_rec = int(round(batch_size * recent_frac))
+            recent_pool = (self.ptr - arange(1, min(self.recent_eps, self.size) + 1, device = self.device)) % self.size
+            rec_succ = recent_pool[self.ep_success[recent_pool]]
+            ep_idx = cat((self._choice(rec_succ if len(rec_succ) > 0 else succ_ids, n_rec), self._choice(succ_ids, batch_size - n_rec)))
+        else:
+            ep_idx = self._choice(succ_ids, batch_size)
+
+        t = sample_randint_upto(self.lens[ep_idx])
+        return self.states[ep_idx, t], self.ep_goals[ep_idx]
 
 # held-out evaluation & video rendering (pure reactive neural actor)
 
@@ -1305,15 +1339,27 @@ def render_heldout_grid(actor: Module, device: torch.device, eval_states: list[n
 
     return str(out_path), float(np.mean(succ))
 
+def cosine_lr(lr_hi: float, lr_lo: float, prog: float) -> float:
+    return lr_lo + 0.5 * (lr_hi - lr_lo) * (1. + math.cos(math.pi * float(np.clip(prog, 0., 1.))))
+
+def set_lr(opt: AdamW, lr: float):
+    for pg in opt.param_groups:
+        pg['lr'] = lr
+
 # main
 
 def main(
-    total_env_steps: int = 2_000_000,
+    crl_env_steps: int = 1_350_000,
+    sparse_env_steps: int = 1_500_000,
+    switch_to_sparse_native: float = 0.85,
+    start_sparse: bool = False,
     eval_every_steps: int = 25_000,
     target_native_success: float = 0.96,
+    target_native64_success: float = 0.95,
     target_tiers_success: float = 0.90,
     max_steps: int = 240,
     horizon: int = 8,
+    critic_horizon: int = 16,
     num_envs: int = 32,
     num_workers: int = 8,
     batch_size: int = 256,
@@ -1323,6 +1369,12 @@ def main(
     cem_num_iters: int = 1,
     cem_init_std: float = 0.08,
     exploration_goal_prob: float = 0.15,
+    sparse_native_prob: float = 0.80,
+    sparse_actor_lr: float = 2.5e-5,
+    sparse_risk_aversion: float = 0.75,
+    sparse_fail_frac: float = 0.40,
+    succ_anchor_weight: float = 2.0,
+    global_anchor_weight: float = 0.20,
     resume_from: str | None = None,
     record_video: bool = True,
     checkpoint_folder: str = './checkpoints-pusht3d-sgs-crl-supermimic',
@@ -1356,8 +1408,9 @@ def main(
     heldout_anchor = list(anchor_configs)
     heldout_tiers = [materialize_config(configs[int(i)], eval_rng, k) for k, i in enumerate(np.linspace(0, LADDER_SIZE - 1, NUM_HELDOUT_TIERS, dtype = int))]
     heldout_native = [native_config(np.random.default_rng(90_000 + i), i) for i in range(NUM_HELDOUT_NATIVE)]
+    heldout_native64 = [native_config(np.random.default_rng(100_000 + i), i) for i in range(NUM_HELDOUT_NATIVE_64)]
 
-    # models
+    # models (sparse binary critic trained alongside crl from step 0 -> zero warmup on stage switch)
 
     world_model = WorldModel(
         dim_state = DIM_STATE, dim_action = DIM_ACTION, dim_sim_context = 0,
@@ -1376,8 +1429,7 @@ def main(
     ema_actor = EMA(actor, beta = 0.99, include_online_model = False, update_after_step = 0, update_every = 1).to(dev)
     ema_actor.ema_model.requires_grad_(False).eval()
 
-    crl_discount = 0.95
-    env_discount = 0.985
+    crl_discount, env_discount = 0.95, 0.985
 
     sm_crl = SuperMimic(
         actor = actor, world_model = world_model, critic = None, use_ema_critic = False,
@@ -1395,8 +1447,8 @@ def main(
         critic_ema_decay = 0.985, observation_noise_scale = 0.005, discount_factor = env_discount, use_median_grad_clip = True
     ).to(dev)
 
-    if exists(resume_from):
-        ckpt = torch.load(resume_from, map_location = dev, weights_only = True)
+    def load_checkpoint(path: str | Path):
+        ckpt = torch.load(path, map_location = dev, weights_only = True)
         actor.load_state_dict(ckpt['actor'])
         ema_actor.ema_model.load_state_dict(ckpt['actor'])
         world_model.load_state_dict(ckpt['world_model'])
@@ -1405,7 +1457,11 @@ def main(
         if exists(sm_env.ema_critic):
             sm_env.ema_critic.ema_model.load_state_dict(ckpt['critic_env'])
 
+    if exists(resume_from):
+        load_checkpoint(resume_from)
+
     crl_opt = make_adamw(wm_crl, lr = 3e-4)
+    rew_opt = make_adamw(wm_crl.success_head, lr = 2e-4)
     actor_opt = make_adamw(actor, lr = 2e-4)
     critic_env_opt = make_adamw(critic_env, lr = 3e-4)
 
@@ -1419,7 +1475,7 @@ def main(
 
     replay = EpisodeReplayBuffer(max_len = max_steps + 1, device = dev)
 
-    # goal buffer & sgs / exploration-goal reset assignment
+    # reset assignment & exploration state
 
     goal_rng = np.random.default_rng(seed + 135_791)
     goal_buffer = deque([
@@ -1430,43 +1486,55 @@ def main(
     current_config_ids = np.full(num_envs, -1, dtype = int)
     current_goals = np.zeros((num_envs, DIM_GOAL), dtype = np.float32)
     is_explore_goal = np.zeros(num_envs, dtype = bool)
+    is_native_slot = np.zeros(num_envs, dtype = bool)
     reset_counter = 0
 
-    def plan_slot_reset(i: int):
+    def plan_slot_reset(i: int, *, sparse: bool = False):
         nonlocal reset_counter
         reset_counter += 1
-        cfg_state, cfg_id = sampler.sample()
-        cfg_state = np.asarray(cfg_state, dtype = np.float32).copy()
 
-        if len(goal_buffer) > 0 and np.random.rand() < exploration_goal_prob:
-            g_vec = goal_buffer[np.random.randint(len(goal_buffer))].copy()
-            cfg_state[3] = float(g_vec[0] * POS_SCALE)
-            cfg_state[4] = float(g_vec[1] * POS_SCALE)
-            cfg_state[5] = math.atan2(float(g_vec[2]), float(g_vec[3]))
-            if np.random.rand() < 0.50:
-                cfg_state[6:13] = sample_exploration_qpos(goal_rng)
+        if sparse and np.random.rand() < sparse_native_prob:
+            cfg_state = native_config(goal_rng)
             current_config_ids[i] = -1
-            is_explore_goal[i] = True
-            current_goals[i] = g_vec
+            is_explore_goal[i], is_native_slot[i] = False, True
         else:
-            current_config_ids[i] = int(cfg_id)
-            is_explore_goal[i] = False
-            gyaw = float(cfg_state[5])
-            current_goals[i] = np.array([cfg_state[3] / POS_SCALE, cfg_state[4] / POS_SCALE, math.sin(gyaw), math.cos(gyaw)], dtype = np.float32)
+            cfg_state, cfg_id = sampler.sample()
+            cfg_state = np.asarray(cfg_state, dtype = np.float32).copy()
+            is_native_slot[i] = False
 
+            if (not sparse) and len(goal_buffer) > 0 and np.random.rand() < exploration_goal_prob:
+                g_vec = goal_buffer[np.random.randint(len(goal_buffer))].copy()
+                cfg_state[3], cfg_state[4] = float(g_vec[0] * POS_SCALE), float(g_vec[1] * POS_SCALE)
+                cfg_state[5] = math.atan2(float(g_vec[2]), float(g_vec[3]))
+                if np.random.rand() < 0.50:
+                    cfg_state[6:13] = sample_exploration_qpos(goal_rng)
+                current_config_ids[i], is_explore_goal[i] = -1, True
+                current_goals[i] = g_vec
+                return (i, cfg_state, seed + reset_counter)
+
+            current_config_ids[i], is_explore_goal[i] = int(cfg_id), False
+
+        gyaw = float(cfg_state[5])
+        current_goals[i] = np.array([cfg_state[3] / POS_SCALE, cfg_state[4] / POS_SCALE, math.sin(gyaw), math.cos(gyaw)], dtype = np.float32)
         return (i, cfg_state, seed + reset_counter)
 
-    init_raws = pool.reset_train_slots([plan_slot_reset(i) for i in range(num_envs)])
-    obs_raw = np.stack([init_raws[i] for i in range(num_envs)])
-    state_np = raw_obs_to_state(obs_raw)
+    noise_crl = rearrange(np.geomspace(0.05, 0.45, num_envs).astype(np.float32), 'n -> n 1')
+    noise_sparse = rearrange(np.geomspace(0.02, 0.18, num_envs).astype(np.float32), 'n -> n 1')
 
-    ep_states = [[state_np[i].copy()] for i in range(num_envs)]
-    ep_actions = [[] for _ in range(num_envs)]
-    ar1_noise = np.zeros((num_envs, DIM_ACTION), dtype = np.float32)
-    env_noise_stds = rearrange(np.geomspace(0.05, 0.45, num_envs).astype(np.float32), 'n -> n 1')
+    obs_raw = state_np = ep_states = ep_actions = ar1_noise = None
     recent_succ = deque(maxlen = 200)
     env_steps = total_eps = 0
     ema_gnorm_crl = ema_gnorm_env = None
+
+    def reset_all_slots(*, sparse: bool):
+        nonlocal obs_raw, state_np, ep_states, ep_actions, ar1_noise
+        init_raws = pool.reset_train_slots([plan_slot_reset(i, sparse = sparse) for i in range(num_envs)])
+        obs_raw = np.stack([init_raws[i] for i in range(num_envs)])
+        state_np = raw_obs_to_state(obs_raw)
+        ep_states = [[state_np[i].copy()] for i in range(num_envs)]
+        ep_actions = [[] for _ in range(num_envs)]
+        ar1_noise = np.zeros((num_envs, DIM_ACTION), dtype = np.float32)
+        recent_succ.clear()
 
     step_weights_cem = 0.85 ** arange(horizon, device = dev, dtype = torch.float32)
     step_weights_cem = step_weights_cem / step_weights_cem.sum()
@@ -1475,9 +1543,10 @@ def main(
     # collection & updates
 
     @torch.no_grad()
-    def collect_steps(num_vec_steps: int, *, random_actions: bool = False):
+    def collect_steps(num_vec_steps: int, *, sparse: bool = False, random_actions: bool = False):
         nonlocal obs_raw, state_np, ar1_noise, env_steps, total_eps
         corr, innov = 0.7, math.sqrt(1. - 0.7 ** 2)
+        noise_stds = noise_sparse if sparse else noise_crl
 
         for _ in range(num_vec_steps):
             ar1_noise = corr * ar1_noise + innov * np.random.randn(num_envs, DIM_ACTION).astype(np.float32)
@@ -1486,7 +1555,7 @@ def main(
             else:
                 with temp_eval(actor):
                     act_mean = actor(to_float_tensor(state_np, dev), to_float_tensor(current_goals, dev)).cpu().numpy()
-                act_np = np.clip(act_mean + env_noise_stds * ar1_noise, -1., 1.).astype(np.float32)
+                act_np = np.clip(act_mean + noise_stds * ar1_noise, -1., 1.).astype(np.float32)
 
             next_raw, terminated, truncated, _ = pool.step_train(act_np)
             final_state = raw_obs_to_state(next_raw)
@@ -1496,12 +1565,17 @@ def main(
             for i in range(num_envs):
                 ep_actions[i].append(act_np[i].copy())
                 ep_states[i].append(final_state[i].copy())
-                if np.random.rand() < 0.05:
+                if (not sparse) and np.random.rand() < 0.05:
                     goal_buffer.append(final_state[i, :DIM_GOAL].copy())
 
                 if terminated[i] or truncated[i]:
                     total_eps += 1
-                    if not is_explore_goal[i]:
+                    if sparse:
+                        if is_native_slot[i]:
+                            recent_succ.append(float(terminated[i]))
+                        if current_config_ids[i] >= 0:
+                            sampler.update([current_config_ids[i]], [float(terminated[i])])
+                    elif not is_explore_goal[i]:
                         recent_succ.append(float(terminated[i]))
                         sampler.update([current_config_ids[i]], [float(terminated[i])])
                     replay.add_episode(np.asarray(ep_states[i]), np.asarray(ep_actions[i]), current_goals[i], bool(terminated[i]))
@@ -1509,7 +1583,7 @@ def main(
 
             next_state = final_state.copy()
             if done_ids:
-                reset_obs_map = pool.reset_train_slots([plan_slot_reset(i) for i in done_ids])
+                reset_obs_map = pool.reset_train_slots([plan_slot_reset(i, sparse = sparse) for i in done_ids])
                 for i in done_ids:
                     next_raw[i] = reset_obs_map[i]
                     next_state[i] = raw_obs_to_state(reset_obs_map[i])
@@ -1517,10 +1591,10 @@ def main(
 
             obs_raw, state_np = next_raw, next_state
 
-    def update_world_model(num_updates: int) -> float:
+    def update_world_model(num_updates: int, recent_frac: float = 0.40) -> float:
         last = None
         for _ in range(num_updates):
-            s0, acts, next_s = replay.sample_wm_windows(batch_size, horizon = horizon)
+            s0, acts, next_s = replay.sample_wm_windows(batch_size, horizon = horizon, recent_frac = recent_frac)
             last = wm_trainer(s0, acts, next_s)
         return float(last.item()) if exists(last) else 0.
 
@@ -1534,13 +1608,13 @@ def main(
                 e_t = world_model.step_embed(s_t, a_t)
                 e_fut = world_model.step_embed(s_fut, a_fut)
 
-            z_sa = wm_crl.phi_proj(e_t)
-            z_g = wm_crl.goal_encoder(g_fut)
+            z_sa, z_g = wm_crl.phi_proj(e_t), wm_crl.goal_encoder(g_fut)
             z_g_all = cat((z_g, wm_crl.goal_encoder(replay.sample_extra_neg_goals(batch_size))), dim = 0)
             crl_loss = wm_crl.contrastive_loss(z_sa, z_g_all)
             cos_err = (1. - einsum(l2norm(wm_crl.phi_proj(e_fut)), l2norm(z_g), 'b d, b d -> b')).mean()
 
-            s_sc, a_sc, g_sc, y_sc = replay.sample_success_batch(batch_size)
+            unbiased = replay.size > 0 and float(replay.ep_success[:replay.size].float().mean().item()) >= 0.25
+            s_sc, a_sc, g_sc, y_sc = replay.sample_success_batch(512 if unbiased else batch_size, pos_frac = 0. if unbiased else 0.20)
             with temp_eval(world_model), torch.no_grad():
                 e_sc = world_model.step_embed(s_sc, a_sc)
             succ_loss = F.binary_cross_entropy_with_logits(wm_crl.predict_success_logits(e_sc, g_sc), y_sc)
@@ -1554,7 +1628,34 @@ def main(
 
         return (float(last_crl.item()), float(last_cos.item()), float(last_succ.item())) if exists(last_crl) else (0., 0., 0.)
 
-    def update_actor_and_critic(num_updates: int) -> dict:
+    def update_binary_reward_head(num_updates: int) -> tuple[float, float, float]:
+        # unbiased real transitions -> exact calibrated binary sparse reward P(terminated=1 | e, g)
+        wm_crl.success_head.train()
+        last_loss = p_pos = p_neg = 0.
+
+        for _ in range(num_updates):
+            s_sc, a_sc, g_sc, y_sc = replay.sample_success_batch(512, pos_frac = 0., recent_frac = 0.50)
+            with temp_eval(world_model), torch.no_grad():
+                e_sc = world_model.step_embed(s_sc, a_sc)
+            logits = wm_crl.predict_success_logits(e_sc, g_sc)
+            loss = F.binary_cross_entropy_with_logits(logits, y_sc)
+
+            rew_opt.zero_grad(set_to_none = True)
+            loss.backward()
+            clip_grad_norm_(wm_crl.success_head.parameters(), 1.)
+            rew_opt.step()
+
+            with torch.no_grad():
+                probs, pos_m = logits.sigmoid(), y_sc > 0.5
+                last_loss = float(loss.item())
+                if pos_m.any():
+                    p_pos = float(probs[pos_m].mean().item())
+                if (~pos_m).any():
+                    p_neg = float(probs[~pos_m].mean().item())
+
+        return last_loss, p_pos, p_neg
+
+    def update_actor_and_critic_crl(num_updates: int) -> dict:
         nonlocal ema_gnorm_crl, ema_gnorm_env
         sm_crl.train()
         sm_env.train()
@@ -1574,7 +1675,7 @@ def main(
             r_crl = (1. - crl_discount) * q_crl
             sm_env._action_probe = sm_crl._action_probe
 
-            # 1. gradient-balanced direct crl + sparse env bptt
+            # 1. gradient-balanced dense crl + sparse binary env bptt
 
             actor_opt.zero_grad(set_to_none = True)
             loss_crl = sm_crl.actor_loss(r_crl, bootstrap_value = q_crl[:, -1], actions = rollout.actions)
@@ -1588,12 +1689,9 @@ def main(
 
             scale_c, scale_e = 0.5 / max(ema_gnorm_crl, 1e-6), 0.5 / max(ema_gnorm_env, 1e-6)
             for p, gc, ge in zip(actor_params, grads_crl, grads_env):
-                if exists(gc) or exists(ge):
-                    p.grad = (gc * scale_c if exists(gc) else 0.) + (ge * scale_e if exists(ge) else 0.)
-                else:
-                    p.grad = None
+                p.grad = ((gc * scale_c if exists(gc) else 0.) + (ge * scale_e if exists(ge) else 0.)) if (exists(gc) or exists(ge)) else None
 
-            # 2. ood-safe low-budget trust-region cem outcome selection in imagination
+            # 2. low-budget trust-region imagination cem during crl bootstrap
 
             if exists(cem_imag) and env_steps >= 8_192 and divisible_by(ac_i, 2):
                 b_cem = min(64, s_0.shape[0])
@@ -1612,9 +1710,7 @@ def main(
                         s_traj.append(cur_sc)
                     s_sel = stack(s_traj, dim = 1)
 
-                pos_m = adv_c > 1e-4
-                bc_val = 0.
-
+                pos_m, bc_val = adv_c > 1e-4, 0.
                 if pos_m.any():
                     adv_norm = (adv_c / adv_c[pos_m].mean().clamp_min(1e-4)).clamp(0., 3.)
                     w_traj = torch.where(pos_m, adv_norm, zeros_like(adv_c))
@@ -1638,9 +1734,9 @@ def main(
             actor_opt.step()
             ema_actor.update()
 
-            # 3. real-grounded sparse binary env critic td(lambda) update
+            # 3. sparse binary env critic trained alongside crl (16-step real td-lambda -> ready on switch!)
 
-            r_states, r_terms, r_goals, r_mask = replay.sample_real_critic_windows(batch_size, horizon = horizon)
+            r_states, r_terms, r_goals, r_mask = replay.sample_real_critic_windows(batch_size, horizon = critic_horizon)
             c_loss = (
                 0.3 * sm_env.critic_loss(rollout.states, p_succ, pred_terminal = p_succ, goals = g, lam = 0.95)
                 + 0.7 * sm_env.critic_loss(r_states, r_terms, pred_terminal = r_terms, goals = r_goals, lam = 0.95, mask = r_mask)
@@ -1659,58 +1755,113 @@ def main(
 
         return last
 
-    # warmup & pretraining
+    def update_actor_and_critic_sparse(num_updates: int) -> dict:
+        sm_env.train()
+        closs_acc, dact_ok_acc, dact_all_acc = [], [], []
+
+        for _ in range(num_updates):
+            s_0, g = replay.sample_imagination_starts(batch_size, recent_frac = 0.50, hindsight_goal_prob = 0., fail_frac = sparse_fail_frac)
+            rollout = sm_env(s_0, actor_goals = repeat(g, 'b g -> b t g', t = horizon), num_rollout_timesteps = horizon)
+            s_final = rollout.states[:, -1]
+
+            with frozen(wm_crl, eval = True):
+                p_succ = wm_crl.predict_success_prob(rollout.embeds, g)
+
+            # 1. pure binary sparse reward supermimic bptt + asymmetric ema proximal trust region
+
+            loss_env = sm_env.actor_loss(
+                p_succ, pred_terminal = p_succ,
+                final_state = s_final, final_goal = g,
+                actions = rollout.actions
+            )
+
+            s_ok, g_ok = replay.sample_success_states(batch_size, recent_frac = 0.50)
+            with torch.no_grad():
+                a_ema_ok = ema_actor.ema_model(s_ok, g_ok)
+                a_ema_0 = ema_actor.ema_model(s_0, g)
+
+            mse_ok = (actor(s_ok, g_ok) - a_ema_ok).square().mean()
+            mse_0 = (rollout.actions[:, 0] - a_ema_0).square().mean()
+
+            actor_opt.zero_grad(set_to_none = True)
+            (loss_env + succ_anchor_weight * mse_ok + global_anchor_weight * mse_0).backward()
+            clip_grad_norm_(actor_params, 0.5)
+            actor_opt.step()
+            ema_actor.update()
+
+            dact_ok_acc.append(float(mse_ok.detach().sqrt().item()))
+            dact_all_acc.append(float(mse_0.detach().sqrt().item()))
+
+            # 2. 100% real unbiased 16-step td(lambda) sparse binary critic update
+
+            r_states, r_terms, r_goals, r_mask = replay.sample_real_critic_windows(batch_size, horizon = critic_horizon, recent_frac = 0.50, succ_frac = 0.)
+            c_loss = sm_env.critic_loss(r_states, r_terms, pred_terminal = r_terms, goals = r_goals, lam = 0.95, mask = r_mask)
+            critic_env_opt.zero_grad(set_to_none = True)
+            c_loss.backward()
+            clip_grad_norm_(critic_env.parameters(), 1.)
+            critic_env_opt.step()
+            sm_env.update_ema()
+            closs_acc.append(float(c_loss.item()))
+
+        return dict(
+            closs = sum(closs_acc) / len(closs_acc),
+            dact_ok = sum(dact_ok_acc) / len(dact_ok_acc),
+            dact_all = sum(dact_all_acc) / len(dact_all_acc)
+        )
+
+    # evaluation helper
 
     t0 = time.time()
-    while replay.size < 32 or env_steps < 8_192:
-        collect_steps(max(16, 4_096 // (4 * num_envs)), random_actions = not exists(resume_from))
+    best_score, best_ckpt = float('-inf'), ckpt_dir / 'best.pt'
 
-    wm_loss = update_world_model(50 if exists(resume_from) else 250)
-    crl_loss, cos_err, succ_loss = update_crl_and_success(30 if exists(resume_from) else 150)
-
-    print(
-        f'[pusht3d-supermimic-crl] start | dev={dev} D={DIM_STATE} H={horizon} envs={num_envs}x{num_workers}w '
-        f'cem_imag={use_cem_imag}(N={cem_num_samples},it={cem_num_iters},std={cem_init_std}) seed={seed} '
-        f'| warmup_eps={replay.size} warmup_succ={int(replay.ep_success[:replay.size].sum().item())}',
-        flush = True
-    )
-
-    best_score, next_eval, best_ckpt = float('-inf'), eval_every_steps, ckpt_dir / 'best.pt'
-
-    def run_eval(wm_l, crl_l, cos_e, sc_l, ac_m):
+    def run_eval(stage: str, metrics: dict):
         nonlocal best_score
         policy = ema_actor.ema_model
         anchor_g = evaluate_heldout(policy, dev, pool, heldout_anchor, max_steps = max_steps, seed_base = 10_000)
         tiers_g = evaluate_heldout(policy, dev, pool, heldout_tiers, max_steps = max_steps, seed_base = 30_000)
         native_g = evaluate_heldout(policy, dev, pool, heldout_native, max_steps = max_steps, seed_base = 50_000)
+        native64_g = evaluate_heldout(policy, dev, pool, heldout_native64, max_steps = max_steps, seed_base = 60_000) if stage == 'sparse' else None
 
         k_star = int(compute_frontier_k(sampler.success_rates, sampler.counts))
         train_succ = float(np.mean(recent_succ)) if recent_succ else 0.
         elapsed = round(time.time() - t0, 1)
 
         row = dict(
-            env_steps = env_steps, episodes = total_eps, elapsed_sec = elapsed,
-            k_star = k_star, train_succ = train_succ,
-            wm_loss = wm_l, crl_loss = crl_l, self_cos_err = cos_e, succ_loss = sc_l, **ac_m,
+            stage = stage, env_steps = env_steps, episodes = total_eps, elapsed_sec = elapsed,
+            k_star = k_star, train_succ = train_succ, **metrics,
             heldout_anchor_greedy = anchor_g['success_rate'], heldout_anchor_cov = anchor_g['max_cov'],
             heldout_tiers_greedy = tiers_g['success_rate'], heldout_tiers_cov = tiers_g['max_cov'],
-            heldout_native_greedy = native_g['success_rate'], heldout_native_cov = native_g['max_cov']
+            heldout_native_greedy = native_g['success_rate'], heldout_native_cov = native_g['max_cov'],
+            heldout_native64_greedy = native64_g['success_rate'] if exists(native64_g) else 0.,
+            heldout_native64_cov = native64_g['max_cov'] if exists(native64_g) else 0.
         )
         append_jsonl(log_file, row)
 
+        n64_str = f' | nat64 {native64_g["success_rate"]:4.1%} ({native64_g["max_cov"]:.2f})' if exists(native64_g) else ''
+        extra = (
+            f'wm {metrics["wm_loss"]:.4f} crl {metrics["crl_loss"]:.3f} | adv {metrics["cem_adv"]:+.3f} bc {metrics["cem_bc_loss"]:.3f}'
+            if stage == 'crl' else
+            f'wm {metrics["wm_loss"]:.4f} p+ {metrics["p_pos"]:.2f}/p- {metrics["p_neg"]:.3f} cl {metrics["closs"]:.4f} dA {metrics["dact_ok"]:.3f}/{metrics["dact_all"]:.3f}'
+        )
         print(
-            f'[pusht3d-supermimic-crl] steps {env_steps:7d} (ep {total_eps:5d}, {elapsed:6.1f}s) | k* {k_star:3d}/{len(configs)-1} | train {train_succ:4.1%} | '
-            f'anchor {anchor_g["success_rate"]:4.1%} ({anchor_g["max_cov"]:.2f}) | tiers {tiers_g["success_rate"]:4.1%} ({tiers_g["max_cov"]:.2f}) | '
-            f'native {native_g["success_rate"]:4.1%} ({native_g["max_cov"]:.2f}) | wm {wm_l:.4f} crl {crl_l:.3f} | '
-            f'adv {ac_m["cem_adv"]:+.3f} bc {ac_m["cem_bc_loss"]:.3f}',
+            f'[pusht3d-{stage}] steps {env_steps:7d} (ep {total_eps:5d}, {elapsed:6.1f}s) | k* {k_star:3d}/{len(configs)-1} | train {train_succ:4.1%} | '
+            f'anchor {anchor_g["success_rate"]:4.1%} | tiers {tiers_g["success_rate"]:4.1%} | '
+            f'native {native_g["success_rate"]:4.1%} ({native_g["max_cov"]:.2f}){n64_str} | {extra}',
             flush = True
         )
 
-        score = (
-            2. * native_g['success_rate'] + 0.5 * native_g['max_cov']
-            + tiers_g['success_rate'] + 0.5 * tiers_g['max_cov']
-            + 0.5 * anchor_g['success_rate'] + 0.2 * (k_star / (len(configs) - 1))
-        )
+        if exists(native64_g):
+            score = (
+                3. * native64_g['success_rate'] + 0.5 * native64_g['max_cov']
+                + native_g['success_rate'] + tiers_g['success_rate'] + 0.5 * anchor_g['success_rate']
+            )
+        else:
+            score = (
+                2. * native_g['success_rate'] + 0.5 * native_g['max_cov']
+                + tiers_g['success_rate'] + 0.5 * tiers_g['max_cov']
+                + 0.5 * anchor_g['success_rate'] + 0.2 * (k_star / (len(configs) - 1))
+            )
+
         if score >= best_score:
             best_score = score
             torch.save(dict(
@@ -1719,45 +1870,139 @@ def main(
                 wm_crl = wm_crl.state_dict(),
                 critic_env = critic_env.state_dict(),
                 env_steps = env_steps,
-                k_star = k_star
+                k_star = k_star,
+                stage = stage
             ), best_ckpt)
 
         return row
 
-    run_eval(wm_loss, crl_loss, cos_err, succ_loss, dict(dist_mean = 0., cem_adv = 0., cem_bc_loss = 0.))
+    def is_converged(row: dict) -> bool:
+        if target_native_success <= 0.:
+            return False
+        ok_16 = row['heldout_native_greedy'] >= target_native_success
+        ok_64 = (row['stage'] != 'sparse') or (row['heldout_native64_greedy'] >= target_native64_success)
+        return ok_16 and ok_64 and row['heldout_tiers_greedy'] >= target_tiers_success
 
-    # training loop
+    # stage 1: dense crl supermimic + imagination cem + sgs (critic trained alongside)
 
-    converged_streak = 0
-    while env_steps < total_env_steps:
-        prog = min(env_steps / float(max(total_env_steps, 1)), 1.)
-        cur_lr = 6e-5 + 0.5 * (2e-4 - 6e-5) * (1. + math.cos(math.pi * prog))
-        for pg in actor_opt.param_groups:
-            pg['lr'] = cur_lr
+    converged = False
+    if not start_sparse and crl_env_steps > 0:
+        reset_all_slots(sparse = False)
+        while replay.size < 32 or env_steps < 8_192:
+            collect_steps(max(16, 4_096 // (4 * num_envs)), sparse = False, random_actions = not exists(resume_from))
 
-        collect_steps(16)
-        wm_loss = update_world_model(14)
-        crl_loss, cos_err, succ_loss = update_crl_and_success(12)
-        ac_metrics = update_actor_and_critic(5)
+        wm_loss = update_world_model(50 if exists(resume_from) else 250)
+        crl_loss, cos_err, succ_loss = update_crl_and_success(30 if exists(resume_from) else 150)
 
-        if env_steps < next_eval and env_steps < total_env_steps:
-            continue
+        print(
+            f'[pusht3d-crl] start | dev={dev} D={DIM_STATE} H={horizon} cH={critic_horizon} envs={num_envs}x{num_workers}w '
+            f'cem_imag={use_cem_imag}(N={cem_num_samples},it={cem_num_iters},std={cem_init_std}) seed={seed} '
+            f'| warmup_eps={replay.size} warmup_succ={int(replay.ep_success[:replay.size].sum().item())}',
+            flush = True
+        )
 
-        row = run_eval(wm_loss, crl_loss, cos_err, succ_loss, ac_metrics)
-        if target_native_success > 0. and row['heldout_native_greedy'] >= target_native_success and row['heldout_tiers_greedy'] >= target_tiers_success:
-            converged_streak += 1
-            if converged_streak >= 2:
-                print(
-                    f'[pusht3d-supermimic-crl] converged: native={row["heldout_native_greedy"]:.1%} '
-                    f'tiers={row["heldout_tiers_greedy"]:.1%} at {env_steps:,} steps',
-                    flush = True
-                )
-                break
-        else:
-            converged_streak = 0
+        run_eval('crl', dict(wm_loss = wm_loss, crl_loss = crl_loss, self_cos_err = cos_err, succ_loss = succ_loss, dist_mean = 0., cem_adv = 0., cem_bc_loss = 0.))
 
-        while next_eval <= env_steps:
-            next_eval += eval_every_steps
+        next_eval, switch_streak, converged_streak = env_steps + eval_every_steps, 0, 0
+        while env_steps < crl_env_steps:
+            set_lr(actor_opt, cosine_lr(2e-4, 6e-5, env_steps / float(max(crl_env_steps, 1))))
+
+            collect_steps(16, sparse = False)
+            wm_loss = update_world_model(14)
+            crl_loss, cos_err, succ_loss = update_crl_and_success(12)
+            ac_metrics = update_actor_and_critic_crl(5)
+
+            if env_steps < next_eval and env_steps < crl_env_steps:
+                continue
+
+            row = run_eval('crl', dict(wm_loss = wm_loss, crl_loss = crl_loss, self_cos_err = cos_err, succ_loss = succ_loss, **ac_metrics))
+            if is_converged(row):
+                converged_streak += 1
+                if converged_streak >= 2:
+                    converged = True
+                    print(f'[pusht3d-crl] converged at {env_steps:,} steps', flush = True)
+                    break
+            else:
+                converged_streak = 0
+
+            if sparse_env_steps > 0 and switch_to_sparse_native > 0. and row['heldout_native_greedy'] >= switch_to_sparse_native:
+                switch_streak += 1
+                if switch_streak >= 2:
+                    print(f'[pusht3d-crl] switching to sparse binary supermimic at {env_steps:,} steps (native={row["heldout_native_greedy"]:.1%})', flush = True)
+                    break
+            else:
+                switch_streak = 0
+
+            while next_eval <= env_steps:
+                next_eval += eval_every_steps
+
+    # stage 2: seamless switch to pure binary sparse reward supermimic (proximal ema trust region)
+
+    if not converged and sparse_env_steps > 0:
+        if (not start_sparse) and best_ckpt.exists():
+            load_checkpoint(best_ckpt)
+
+        sm_env.risk_aversion = sparse_risk_aversion
+        sm_env.observation_noise_scale = 0.003
+        best_score = float('-inf')
+        reset_all_slots(sparse = True)
+
+        # zero warmup when continuing in-process (replay + critic + wm + rew_head already warm); brief fill only on cold resume
+        cold_start = replay.size < 64
+        if cold_start:
+            warm_target = env_steps + 16_384
+            while replay.size < 64 or env_steps < warm_target:
+                collect_steps(16, sparse = True)
+
+        set_lr(wm_trainer.optimizer, 1e-4)
+        set_lr(rew_opt, 2e-4)
+        set_lr(critic_env_opt, 1e-4)
+        wm_loss = update_world_model(100 if cold_start else 0, recent_frac = 0.50)
+        rew_loss, p_pos, p_neg = update_binary_reward_head(80 if cold_start else 0)
+
+        print(
+            f'[pusht3d-sparse] start | dev={dev} native_prob={sparse_native_prob} lr={sparse_actor_lr:.1e}->{sparse_actor_lr * 0.2:.1e} '
+            f'risk={sparse_risk_aversion} fail_frac={sparse_fail_frac} anchor={succ_anchor_weight}/{global_anchor_weight} '
+            f'| replay_eps={replay.size}',
+            flush = True
+        )
+
+        run_eval('sparse', dict(wm_loss = wm_loss, rew_loss = rew_loss, p_pos = p_pos, p_neg = p_neg, closs = 0., dact_ok = 0., dact_all = 0.))
+
+        sparse_start = env_steps
+        sparse_end = sparse_start + sparse_env_steps
+        next_eval, outer_i, converged_streak = env_steps + eval_every_steps, 0, 0
+
+        while env_steps < sparse_end:
+            outer_i += 1
+            prog = min((env_steps - sparse_start) / float(max(sparse_env_steps, 1)), 1.)
+            lr_warm = min(1., outer_i / 10.)
+
+            set_lr(actor_opt, lr_warm * cosine_lr(sparse_actor_lr, sparse_actor_lr * 0.2, prog))
+            set_lr(wm_trainer.optimizer, cosine_lr(1e-4, 2e-5, prog))
+            set_lr(rew_opt, cosine_lr(2e-4, 3e-5, prog))
+            set_lr(critic_env_opt, cosine_lr(1e-4, 2e-5, prog))
+
+            collect_steps(16, sparse = True)
+            wm_loss = update_world_model(12, recent_frac = 0.50)
+            rew_loss, p_pos, p_neg = update_binary_reward_head(10)
+            ac_metrics = update_actor_and_critic_sparse(4)
+
+            if env_steps < next_eval and env_steps < sparse_end:
+                continue
+
+            row = run_eval('sparse', dict(wm_loss = wm_loss, rew_loss = rew_loss, p_pos = p_pos, p_neg = p_neg, **ac_metrics))
+            if is_converged(row):
+                converged_streak += 1
+                if converged_streak >= 2:
+                    converged = True
+                    print(f'[pusht3d-sparse] converged: native={row["heldout_native_greedy"]:.1%} nat64={row["heldout_native64_greedy"]:.1%} tiers={row["heldout_tiers_greedy"]:.1%} at {env_steps:,} steps', flush = True)
+                    break
+            else:
+                converged_streak = 0
+
+            while next_eval <= env_steps:
+                next_eval += eval_every_steps
 
     if record_video and best_ckpt.exists():
         ema_actor.ema_model.load_state_dict(torch.load(best_ckpt, map_location = dev, weights_only = True)['actor'])
