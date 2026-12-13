@@ -402,3 +402,14 @@ wait until 3-5k steps at least
     url     = {https://arxiv.org/abs/2605.31273}
 }
 ```
+
+```bibtex
+@inproceedings{anonymous2027rdr,
+    title     = {Relative Deadline Regret for Goal-Conditioned Reinforcement Learning},
+    author    = {Anonymous},
+    booktitle = {Submitted to The Fifteenth International Conference on Learning Representations},
+    year      = {2027},
+    url       = {https://openreview.net/forum?id=w4UZCp5F3b},
+    note      = {under review}
+}
+```

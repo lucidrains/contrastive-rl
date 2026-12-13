@@ -1351,4 +1351,40 @@ def test_latent_rollout_survival_e2e(model_based):
     assert sum(p.grad.norm().item() for p in actor.parameters() if p.grad is not None) > 0.
     assert sum(p.grad.norm().item() for p in crl.survival_head.parameters() if p.grad is not None) == 0.
 
+@param('use_survival', (False, True))
+@param('discount_condition', (False, True))
+@param('action_bounds', ((-1., 1.), None))
+def test_actor_trainer_candidate_awr(use_survival, discount_condition, action_bounds):
+    from contrastive_rl_pytorch import ActorTrainer, SurvivalPredictor
+
+    dim_state = 4
+    dim_action = 2
+    dim_embed = 16
+    dim_disc = 1 if discount_condition else 0
+
+    encoder = nn.Sequential(nn.Linear(dim_state + dim_action + dim_disc, 32), nn.SiLU(), nn.Linear(32, dim_embed))
+    goal_encoder = nn.Sequential(nn.Linear(dim_state, 32), nn.SiLU(), nn.Linear(32, dim_embed))
+    actor = nn.Sequential(nn.Linear(dim_state * 2 + dim_disc, 32), nn.SiLU(), nn.Linear(32, dim_action), nn.Tanh())
+    survival_encoder = SurvivalPredictor(dim_state + dim_action + dim_disc, dim_hidden = 16, depth = 1) if use_survival else None
+
+    actor_trainer = ActorTrainer(
+        actor,
+        encoder,
+        goal_encoder,
+        batch_size = 8,
+        cpu = True,
+        discount = (0.9, 0.99),
+        discount_condition = discount_condition,
+        num_action_candidates = 8,
+        action_bounds = action_bounds,
+        survival_encoder = survival_encoder
+    )
+
+    trajs = torch.randn(16, 12, dim_state)
+    before = [p.clone() for p in actor.parameters()]
+    loss = actor_trainer(trajs, 3, pbar = False)
+
+    assert torch.isfinite(torch.tensor(loss)) and loss >= 0.
+    assert any(not torch.allclose(a, b) for a, b in zip(before, actor.parameters()))
+
 

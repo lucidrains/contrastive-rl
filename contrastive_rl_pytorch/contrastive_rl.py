@@ -316,6 +316,47 @@ def sample_truncated_geometric(
 
 sample_truncated_geometric_time = sample_truncated_geometric
 
+# sample candidate actions around the actor output: current, local gaussian, and uniform
+
+def sample_action_candidates(
+    actions: Tensor,
+    num_candidates: int,
+    noise_std = 0.35,
+    uniform_frac = 0.25,
+    bounds: tuple[float, float] | None = (-1., 1.)
+) -> Tensor:
+    assert num_candidates >= 2
+    assert noise_std >= 0.
+    assert 0. <= uniform_frac <= 1.
+
+    actions = actions.detach()
+
+    if exists(bounds):
+        low, high = bounds
+        assert low < high
+        actions = actions.clamp(low, high)
+
+    num_samples = num_candidates - 1
+    num_uniform = round(num_samples * uniform_frac) if exists(bounds) else 0
+    num_noisy = num_samples - num_uniform
+
+    current = rearrange(actions, 'b ... -> b 1 ...')
+
+    noisy = None
+    if num_noisy > 0:
+        noisy = repeat(actions, 'b ... -> b k ...', k = num_noisy)
+        noisy = noisy + torch.randn_like(noisy) * noise_std
+
+        if exists(bounds):
+            noisy = noisy.clamp(low, high)
+
+    uniform = None
+    if num_uniform > 0:
+        batch, *dims = actions.shape
+        uniform = actions.new_empty(batch, num_uniform, *dims).uniform_(low, high)
+
+    return safe_cat((current, noisy, uniform), dim = 1)
+
 # sample discount
 
 def sample_discount(
@@ -677,7 +718,10 @@ class ContrastiveWrapper(Module):
             if exists(survival_mass):
                 survival_mass, _ = self.all_gather(survival_mass)
 
-        has_temporal_targets = getattr(self.contrastive_learn, 'accepts_temporal_targets', False)
+        has_temporal_targets = (
+            isinstance(self.contrastive_learn, BaseContrastiveLearning)
+            and self.contrastive_learn.accepts_temporal_targets
+        )
         cl_kwargs = dict(survival_mass = survival_mass) if exists(survival_mass) else dict()
 
         if has_temporal_targets:
@@ -1045,7 +1089,10 @@ class ContrastiveRLTrainer(Module):
 
     @property
     def sigmoid_bias(self):
-        return getattr(self.unwrapped_contrast_wrapper.contrastive_learn, 'bias', 0.)
+        if not self.use_sigmoid:
+            return 0.
+
+        return self.unwrapped_contrast_wrapper.contrastive_learn.bias
 
     @property
     def device(self):
@@ -1293,12 +1340,22 @@ class ActorTrainer(Module):
         action_adapter = None,
         survival_encoder: Module | None = None,
         survival_penalty_weight = 1.,
-        survival_eps = 1e-6
+        survival_eps = 1e-6,
+        num_action_candidates = 0,
+        candidate_noise_std = 0.35,
+        candidate_uniform_frac = 0.25,
+        candidate_temp = 2.,
+        action_bounds = (-1., 1.)
     ):
         super().__init__()
 
         assert batch_size >= 1
         assert not exists(num_discrete_actions) or num_discrete_actions >= 1
+        assert num_action_candidates >= 0
+        assert not (num_action_candidates > 1 and exists(num_discrete_actions)), 'num_action_candidates is only used for continuous actions'
+        assert candidate_noise_std >= 0.
+        assert 0. <= candidate_uniform_frac <= 1.
+        assert candidate_temp > 0.
         assert 0. <= target_goal_prob <= 1.
         assert action_entropy_loss_weight >= 0.
         assert survival_penalty_weight >= 0. and survival_eps > 0.
@@ -1314,6 +1371,11 @@ class ActorTrainer(Module):
         self.survival_encoder = survival_encoder
         self.survival_penalty_weight = survival_penalty_weight
         self.survival_eps = survival_eps
+        self.num_action_candidates = num_action_candidates
+        self.candidate_noise_std = candidate_noise_std
+        self.candidate_uniform_frac = candidate_uniform_frac
+        self.candidate_temp = candidate_temp
+        self.action_bounds = action_bounds
 
         self.state_to_goal_fn = state_to_goal_fn
         self.state_to_actor_state_fn = state_to_actor_state_fn
@@ -1433,6 +1495,34 @@ class ActorTrainer(Module):
         iter_dataloader = cycle(dataloader)
         iter_goal_dataloader = cycle(goal_dataloader)
 
+        # score (b, d) state-action pairs and (b, k, d) action candidate sets
+
+        def score_actions(state_in, action_in, goal_embed, discount_in = None):
+            critic_in = safe_cat((state_in, action_in, discount_in), dim = -1)
+            scores = self.contrastive_learn(encoder(critic_in), goal_embed, return_contrastive_score = True)
+
+            if exists(survival_encoder):
+                surv_prob = squeeze_last_if_singleton(survival_encoder(critic_in)).sigmoid()
+                scores = scores - self.survival_penalty_weight * survival_distance_penalty(surv_prob, eps = self.survival_eps)
+
+            return scores
+
+        def score_candidates(state_in, candidates, goal_embed, discount_in = None):
+            num_candidates = candidates.shape[1]
+
+            flat_state = repeat(state_in, 'b ... -> (b k) ...', k = num_candidates)
+            flat_actions = rearrange(candidates, 'b k ... -> (b k) ...')
+            flat_goal = repeat(goal_embed, 'b ... -> (b k) ...', k = num_candidates)
+            flat_discount = repeat(discount_in, 'b ... -> (b k) ...', k = num_candidates) if exists(discount_in) else None
+
+            scores = score_actions(flat_state, flat_actions, flat_goal, flat_discount)
+            scores = rearrange(scores, '(b k) -> b k', k = num_candidates)
+
+            if self.normalize_q_values:
+                scores = z_score(scores, dim = -1)
+
+            return scores
+
         # training loop
 
         self.actor.train()
@@ -1465,52 +1555,25 @@ class ActorTrainer(Module):
 
             actor_state = self.state_to_actor_state_fn(state)
             actor_goal = self.state_to_goal_fn(goal)
+            critic_state = self.state_to_critic_state_fn(state)
 
-            actor_input = [actor_state, actor_goal]
-            if exists(batch_discount):
-                actor_input.append(batch_discount)
+            action_logits = self.actor(safe_cat((actor_state, actor_goal, batch_discount), dim = -1))
 
-            action_logits = self.actor(cat(actor_input, dim = -1))
+            with torch.no_grad():
+                encoded_goal = goal_encoder(actor_goal)
 
             if exists(self.num_discrete_actions):
-                num_actions = self.num_discrete_actions
                 action_probs = action_logits.softmax(dim = -1)
-                critic_state = self.state_to_critic_state_fn(state)
 
                 # evaluate all discrete action candidates at once
 
                 with torch.no_grad():
-                    all_actions = torch.eye(num_actions, device = device)
-                    all_actions = repeat(all_actions, 'a na -> b a na', b = batch)
-                    repeated_states = repeat(critic_state, 'b d -> b a d', a = num_actions)
-
-                    critic_input = [repeated_states, all_actions]
-                    if exists(batch_discount):
-                        repeated_discount = repeat(batch_discount, 'b d -> b a d', a = num_actions)
-                        critic_input.append(repeated_discount)
-
-                    state_actions = cat(critic_input, dim = -1)
-                    flat_state_actions = rearrange(state_actions, 'b a d -> (b a) d')
-                    encoded_state_actions = encoder(flat_state_actions)
-                    encoded_state_actions = rearrange(encoded_state_actions, '(b a) d -> b a d', a = num_actions)
-
-                    encoded_goal = goal_encoder(actor_goal)
-                    repeated_goals = repeat(encoded_goal, 'b d -> b a d', a = num_actions)
-
-                    q_values = self.contrastive_learn(
-                        encoded_state_actions,
-                        repeated_goals,
-                        return_contrastive_score = True
+                    all_actions = repeat(
+                        torch.eye(self.num_discrete_actions, device = device, dtype = critic_state.dtype),
+                        'a na -> b a na',
+                        b = batch
                     )
-
-                    if exists(survival_encoder):
-                        surv_logits = squeeze_last_if_singleton(survival_encoder(flat_state_actions))
-                        surv_logits = rearrange(surv_logits, '(b a) -> b a', a = num_actions)
-                        surv_penalty = survival_distance_penalty(surv_logits.sigmoid(), eps = self.survival_eps)
-                        q_values = q_values - self.survival_penalty_weight * surv_penalty
-
-                    if self.normalize_q_values:
-                        q_values = z_score(q_values, dim = -1)
+                    q_values = score_candidates(critic_state, all_actions, encoded_goal, batch_discount)
 
                 # closed-form policy expectation
 
@@ -1529,36 +1592,26 @@ class ActorTrainer(Module):
                 else:
                     action = action_logits
 
-                # encode state
-
                 if action.ndim > 2:
                     action = rearrange(action, 'b c ... -> b (c ...)')
 
-                critic_state = self.state_to_critic_state_fn(state)
+                if self.num_action_candidates > 1:
+                    with torch.no_grad():
+                        candidates = sample_action_candidates(
+                            action,
+                            self.num_action_candidates,
+                            noise_std = self.candidate_noise_std,
+                            uniform_frac = self.candidate_uniform_frac,
+                            bounds = self.action_bounds
+                        )
 
-                critic_input = [critic_state, action]
-                if exists(batch_discount):
-                    critic_input.append(batch_discount)
+                        q_values = score_candidates(critic_state, candidates, encoded_goal, batch_discount)
+                        weights = (self.candidate_temp * q_values).softmax(dim = -1)
+                        target_action = einsum(weights, candidates, 'b k, b k d -> b d')
 
-                critic_in = cat(critic_input, dim = -1)
-                encoded_state_action = encoder(critic_in)
-
-                with torch.no_grad():
-                    encoded_goal = goal_encoder(actor_goal)
-
-                sim = self.contrastive_learn(
-                    encoded_state_action,
-                    encoded_goal,
-                    return_contrastive_score = True
-                )
-
-                dist = -sim
-
-                if exists(survival_encoder):
-                    surv_logits = squeeze_last_if_singleton(survival_encoder(critic_in))
-                    dist = dist + self.survival_penalty_weight * survival_distance_penalty(surv_logits.sigmoid(), eps = self.survival_eps)
-
-                loss = dist.mean()
+                    loss = F.mse_loss(action, target_action)
+                else:
+                    loss = -score_actions(critic_state, action, encoded_goal, batch_discount).mean()
 
                 if self.has_action_entropy_loss and exists(entropy_fn):
                     entropy = entropy_fn(action_logits)
@@ -1658,7 +1711,7 @@ class ContrastiveWorldModel(Module):
 
         self.contrastive_learn = default(contrastive_learn, ContrastiveLearning(l2norm_embed = l2norm_embed))
         self.q_contrastive_learn = default(q_contrastive_learn, self.contrastive_learn)
-        self.l2norm_embed = getattr(self.contrastive_learn, 'l2norm_embed', l2norm_embed)
+        self.l2norm_embed = self.contrastive_learn.l2norm_embed
 
         self.world_model = default(
             world_model,
@@ -1672,7 +1725,7 @@ class ContrastiveWorldModel(Module):
 
     @property
     def rotation(self):
-        return self.contrastive_learn.rotation if getattr(self.contrastive_learn, 'has_rotation', False) else None
+        return self.contrastive_learn.rotation if self.contrastive_learn.has_rotation else None
 
     def action_feat(self, action):
         if not self.discrete_action:
