@@ -114,6 +114,32 @@ trainer = ContrastiveRLTrainer(
 
 `SigmoidContrastiveLearning(time_weight = ..., sep_weight = ...)` adds ChronoSRL's `L_time` and `L_sep` to the sigmoid critic. Set `goal_discount` separately from `discount` to use a different horizon for goal sampling.
 
+## safe contrastive rl
+
+Following [Li et al.](https://arxiv.org/abs/2608.26571), attach a survival predictor $Z_\psi$ trained from Gymnasium's `info['success']` / `info['is_success']` or `truncated` (`survived_from_gym`), adding $-\log(p_{\text{surv}} + \epsilon)$ to the goal distance during policy extraction. Set `mass_weighted_infonce = True` for optional survival-mass weighting of InfoNCE rows.
+
+```python
+from contrastive_rl_pytorch import (
+    ContrastiveRLTrainer,
+    ActorTrainer,
+    SurvivalPredictor,
+    LatentRolloutContrastiveRL,
+    survived_from_gym
+)
+
+# survived = survived_from_gym(terminated, truncated, info)
+
+survival_encoder = SurvivalPredictor(dim_state + dim_action)
+
+critic_trainer = ContrastiveRLTrainer(encoder, goal_encoder, survival_encoder = survival_encoder)
+actor_trainer = ActorTrainer(actor, encoder, goal_encoder, survival_encoder = survival_encoder)
+
+# or with LatentRolloutContrastiveRL (model_based = True or False)
+crl = LatentRolloutContrastiveRL(dim_state = 8, dim_action = 2, predict_survival = True)
+```
+
+`train_lunar_continuous.py` and `train_lunar.py` expose `--predict_survival` and `--mass_weighted_infonce`.
+
 ## quick test
 
 make sure `uv` is installed `pip install uv`
@@ -338,5 +364,41 @@ wait until 3-5k steps at least
     archivePrefix = {arXiv},
     primaryClass = {cs.RO},
     url     = {https://arxiv.org/abs/2610.28480}
+}
+```
+
+```bibtex
+@misc{li2026arrivesurvivescalingsafe,
+    title   = {Arrive and Survive: Scaling Safe Goal-Conditioned Policy Learning from One-Bit Failure Signals},
+    author  = {Guopeng Li and Yiyang Duan and Yiru Jiao and Chengcheng Xu},
+    year    = {2026},
+    eprint  = {2608.26571},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2608.26571}
+}
+```
+
+```bibtex
+@misc{tiofack2026svlgoalconditionedreinforcementlearning,
+    title   = {SVL: Goal-Conditioned Reinforcement Learning as Survival Learning},
+    author  = {Franki Nguimatsia Tiofack and Fabian Schramm and Th{\'e}otime Le Hellard and Justin Carpentier},
+    year    = {2026},
+    eprint  = {2604.17551},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2604.17551}
+}
+```
+
+```bibtex
+@misc{nguimatsiatiofack2026survivalreinforcementlearning,
+    title   = {Survival Reinforcement Learning: Toward Scalable Self-Supervised RL},
+    author  = {Franki Nguimatsia-Tiofack and Fabian Schramm and Th{\'e}otime Le Hellard and Justin Carpentier},
+    year    = {2026},
+    eprint  = {2605.31273},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2605.31273}
 }
 ```

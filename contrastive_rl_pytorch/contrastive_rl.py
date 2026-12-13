@@ -21,6 +21,12 @@ from tqdm import tqdm
 
 from contrastive_rl_pytorch.distributed import is_distributed, AllGather
 from contrastive_rl_pytorch.c_slerp import c_slerp_plan
+from contrastive_rl_pytorch.survival import (
+    calc_survival_targets,
+    squeeze_last_if_singleton,
+    survival_bce_loss,
+    survival_distance_penalty
+)
 
 # ein
 
@@ -37,9 +43,6 @@ def exists(v):
 
 def default(v, d):
     return v if exists(v) else d
-
-def compact(arr):
-    return [v for v in arr if exists(v)]
 
 def compact_with_inverse(arr):
     indices = [i for i, v in enumerate(arr) if exists(v)]
@@ -95,6 +98,20 @@ def make_pbar(num_steps: int, pbar, is_main_process: bool):
 
     pbar_fn = default(pbar, tqdm)
     return pbar_fn(range(num_steps), disable = not is_main_process)
+
+def resolve_episode_failed(survived = None, failed = None, terminated = None, success = None):
+    if exists(survived):
+        assert not exists(failed), 'pass either survived or failed, not both'
+        return ~torch.as_tensor(survived, dtype = torch.bool)
+
+    if exists(failed):
+        return torch.as_tensor(failed, dtype = torch.bool)
+
+    if not exists(terminated):
+        return None
+
+    term = torch.as_tensor(terminated, dtype = torch.bool)
+    return term & ~torch.as_tensor(success, dtype = torch.bool) if exists(success) else term
 
 # distance helper
 
@@ -450,7 +467,8 @@ class ContrastiveLearning(BaseContrastiveLearning):
         return_contrastive_score = False,
         delta_times = None,
         raw_discount = None,
-        goal_states = None
+        goal_states = None,
+        survival_mass = None
     ):
         embeds1, embeds2 = self.prepare_embeddings(embeds1, embeds2)
 
@@ -467,10 +485,17 @@ class ContrastiveLearning(BaseContrastiveLearning):
         # labels, which is 1 across diagonal
 
         labels = arange_from_tensor_dim(embeds1, dim = 0)
-        loss = F.cross_entropy(sim, labels)
+        mass = squeeze_last_if_singleton(survival_mass).to(sim.dtype) if exists(survival_mass) else None
+
+        def ce(logits):
+            if exists(mass):
+                return (F.cross_entropy(logits, labels, reduction = 'none') * mass).mean()
+            return F.cross_entropy(logits, labels)
+
+        loss = ce(sim)
 
         if self.symmetric:
-            loss = (loss + F.cross_entropy(rearrange(sim[:, :labels.shape[0]], 'i j -> j i'), labels)) * 0.5
+            loss = (loss + ce(rearrange(sim[:, :labels.shape[0]], 'i j -> j i'))) * 0.5
 
         if self.has_lse_reg:
             loss = loss + self.lse_reg_weight * sim.logsumexp(dim = -1).square().mean()
@@ -514,7 +539,8 @@ class SigmoidContrastiveLearning(BaseContrastiveLearning):
         return_contrastive_score = False,
         delta_times = None,
         raw_discount = None,
-        goal_states = None
+        goal_states = None,
+        survival_mass = None
     ):
         embeds1, embeds2 = self.prepare_embeddings(embeds1, embeds2)
 
@@ -529,10 +555,13 @@ class SigmoidContrastiveLearning(BaseContrastiveLearning):
             return sim
 
         batch = sim.shape[0]
-        labels = torch.eye(batch, device = sim.device)
-        loss = F.binary_cross_entropy_with_logits(sim, labels)
+        labels = torch.eye(batch, device = sim.device, dtype = sim.dtype)
+        per_row = F.binary_cross_entropy_with_logits(sim, labels, reduction = 'none').mean(dim = -1)
 
-        return loss + self.calc_temporal_loss(embeds1, embeds2, delta_times, raw_discount, goal_states)
+        if exists(survival_mass):
+            per_row = per_row * squeeze_last_if_singleton(survival_mass).to(sim.dtype)
+
+        return per_row.mean() + self.calc_temporal_loss(embeds1, embeds2, delta_times, raw_discount, goal_states)
 
 # compatibility alias - temporal regularization lives on the sigmoid critic
 
@@ -563,7 +592,9 @@ class ContrastiveWrapper(Module):
         contrastive_learn: Module,
         future_encoder: Module | None = None,
         state_decoder: Module | None = None,
-        state_decoder_weight = 1.
+        state_decoder_weight = 1.,
+        survival_encoder: Module | None = None,
+        survival_loss_weight = 1.
     ):
         super().__init__()
 
@@ -572,6 +603,9 @@ class ContrastiveWrapper(Module):
 
         self.state_decoder = state_decoder
         self.state_decoder_weight = state_decoder_weight
+
+        self.survival_encoder = survival_encoder
+        self.survival_loss_weight = survival_loss_weight
 
         self.contrastive_learn = contrastive_learn
         self.all_gather = AllGather()
@@ -595,13 +629,16 @@ class ContrastiveWrapper(Module):
 
     def forward(
         self,
-        past,     # (b d)
-        future,   # (b d)
-        past_action = None, # (b na)
-        discount = None,    # (b 1)
-        delta_times = None, # (b 1)
-        raw_discount = None, # (b 1)
-        extra_negatives = None # (b d)
+        past,                  # (b d)
+        future,                # (b d)
+        past_action = None,    # (b na)
+        discount = None,       # (b 1)
+        delta_times = None,    # (b 1)
+        raw_discount = None,   # (b 1)
+        extra_negatives = None,# (b d)
+        survival_mass = None,  # (b)
+        survival_target = None,# (b)
+        survival_weight = None # (b)
     ):
         if exists(extra_negatives):
             future = safe_cat((future, extra_negatives), dim = 0)
@@ -627,11 +664,21 @@ class ContrastiveWrapper(Module):
             decoded_future = self.state_decoder(future_embed)
             decoder_loss = F.mse_loss(decoded_future, future) * self.state_decoder_weight
 
+        # optional Safe-CRL survival predictor Z_psi(s, a) - Li et al. 2026
+
+        survival_loss = (
+            survival_bce_loss(self.survival_encoder(past), survival_target, weight = survival_weight) * self.survival_loss_weight
+            if exists(self.survival_encoder) and exists(survival_target) else 0.
+        )
+
         if is_distributed():
             encoded_past, _ = self.all_gather(encoded_past)
             encoded_future, _ = self.all_gather(encoded_future)
+            if exists(survival_mass):
+                survival_mass, _ = self.all_gather(survival_mass)
 
         has_temporal_targets = getattr(self.contrastive_learn, 'accepts_temporal_targets', False)
+        cl_kwargs = dict(survival_mass = survival_mass) if exists(survival_mass) else dict()
 
         if has_temporal_targets:
             loss = self.contrastive_learn(
@@ -639,12 +686,13 @@ class ContrastiveWrapper(Module):
                 encoded_future,
                 delta_times = delta_times,
                 raw_discount = raw_discount,
-                goal_states = future
+                goal_states = future,
+                **cl_kwargs
             )
         else:
-            loss = self.contrastive_learn(encoded_past, encoded_future)
+            loss = self.contrastive_learn(encoded_past, encoded_future, **cl_kwargs)
 
-        return loss + decoder_loss
+        return loss + decoder_loss + survival_loss
 
 # contrastive distance reward -> [0, reward_scale]: non-terminal (1 - discount) * r, success full reward
 
@@ -917,16 +965,25 @@ class ContrastiveRLTrainer(Module):
         state_to_goal_fn: Callable = identity,
         state_to_critic_state_fn: Callable = identity,
         state_decoder: Module | None = None,
-        state_decoder_weight = 1.
+        state_decoder_weight = 1.,
+        survival_encoder: Module | None = None,
+        survival_loss_weight = 1.,
+        mass_weighted_infonce = False,   # optional MW-InfoNCE row weighting (Li et al. 2026, eq. 15)
+        censor_truncated = True,
+        monte_carlo_survival = False
     ):
         super().__init__()
 
         assert batch_size >= 1
         assert repetition_factor >= 1
         assert action_chunk_size >= 1
+        assert survival_loss_weight >= 0.
 
         self.state_to_goal_fn = state_to_goal_fn
         self.state_to_critic_state_fn = state_to_critic_state_fn
+        self.mass_weighted_infonce = mass_weighted_infonce
+        self.censor_truncated = censor_truncated
+        self.monte_carlo_survival = monte_carlo_survival
 
         self.accelerator = Accelerator(cpu = cpu, **accelerate_kwargs)
 
@@ -940,7 +997,9 @@ class ContrastiveRLTrainer(Module):
             future_encoder = future_encoder,
             contrastive_learn = contrastive_learn,
             state_decoder = state_decoder,
-            state_decoder_weight = state_decoder_weight
+            state_decoder_weight = state_decoder_weight,
+            survival_encoder = survival_encoder,
+            survival_loss_weight = survival_loss_weight
         )
 
         if exists(action_dim):
@@ -1001,8 +1060,13 @@ class ContrastiveRLTrainer(Module):
         num_train_steps,
         *,
         lens = None,        # (n)
-        actions = None,     # (n na)
+        actions = None,     # (n t na)
         goal_state = None,  # (n t dg)
+        survived = None,    # (n) bool: episode survived (info['success'] or truncated)
+        failed = None,      # (n) bool: episode ended in catastrophic failure (terminated and not info['success'])
+        terminated = None,  # (n) bool: gymnasium terminated flag (paired with optional `success`)
+        truncated = None,   # (n) bool: gymnasium truncated flag (right-censored time limit)
+        success = None,     # (n) bool: gymnasium info['success'] flag
         pbar = None
     ):
         traj_var_lens = exists(lens)
@@ -1012,9 +1076,21 @@ class ContrastiveRLTrainer(Module):
         assert max_traj_len >= 2
         assert not exists(lens) or (lens >= 2).all()
 
+        # resolve episode catastrophic failure signal from gymnasium flags if provided
+
+        ep_failed = resolve_episode_failed(survived = survived, failed = failed, terminated = terminated, success = success)
+        ep_truncated = torch.as_tensor(truncated, dtype = torch.bool) if exists(truncated) else None
+
         # dataset and dataloader
 
-        all_data = dict(states = trajectories, lens = lens, actions = actions, goal_states = goal_state)
+        all_data = dict(
+            states = trajectories,
+            lens = lens,
+            actions = actions,
+            goal_states = goal_state,
+            failed = ep_failed,
+            truncated = ep_truncated
+        )
 
         keys = list(all_data.keys())
         values = list(all_data.values())
@@ -1089,7 +1165,38 @@ class ContrastiveRLTrainer(Module):
                 device = self.device
             )
 
-            delta_times = sample_truncated_geometric(remainder_steps, goal_discount)
+            # optional Safe-CRL survival mass and targets
+
+            survival_mass = survival_target = survival_weight = None
+            sample_rem = remainder_steps
+
+            if exists(data_dict['failed']):
+                batch_failed = repeat(data_dict['failed'], 'b -> (b r)', r = self.repetition_factor)
+                batch_truncated = (
+                    repeat(data_dict['truncated'], 'b -> (b r)', r = self.repetition_factor)
+                    if exists(data_dict['truncated']) else None
+                )
+
+                surv = calc_survival_targets(
+                    rearrange(remainder_steps, 'b 1 -> b'),
+                    failed = batch_failed,
+                    discount = rearrange(discount, 'b 1 -> b'),
+                    truncated = batch_truncated,
+                    monte_carlo = self.monte_carlo_survival,
+                    censor_truncated = self.censor_truncated
+                )
+                survival_mass = surv.survival_mass if self.mass_weighted_infonce else None
+                survival_target = surv.survival_target
+                survival_weight = surv.survival_weight
+
+                # exclude post-failure terminal state from positive future goals
+                sample_rem = torch.where(
+                    rearrange(batch_failed, 'b -> b 1'),
+                    (remainder_steps - 1).clamp(min = 1),
+                    remainder_steps
+                )
+
+            delta_times = sample_truncated_geometric(sample_rem, goal_discount)
             future_times = past_times + delta_times
 
             # pick out the past and future observations as positive pairs
@@ -1109,18 +1216,18 @@ class ContrastiveRLTrainer(Module):
             past_action = None
 
             if exists(data_dict['actions']):
-                actions = data_dict['actions']
-                actions = repeat(actions, 'b ... -> (b r) ...', r = self.repetition_factor)
+                batch_actions = data_dict['actions']
+                batch_actions = repeat(batch_actions, 'b ... -> (b r) ...', r = self.repetition_factor)
 
                 if self.action_chunk_size > 1:
                     # gather the action chunk starting at each past time, clamped to the trajectory end
 
-                    max_action_idx = (actions.shape[1] - 1) if not traj_var_lens else rearrange(traj_lens - 1, 'b -> b 1')
+                    max_action_idx = (batch_actions.shape[1] - 1) if not traj_var_lens else rearrange(traj_lens - 1, 'b -> b 1')
                     action_offsets = arange(self.action_chunk_size, device = self.device)
                     action_times = (past_times + action_offsets).clamp(max = max_action_idx)
-                    past_action = actions[batch_arange, action_times]
+                    past_action = batch_actions[batch_arange, action_times]
                 else:
-                    past_action = actions[batch_arange, past_times]
+                    past_action = batch_actions[batch_arange, past_times]
                     past_action = rearrange(past_action, 'b 1 ... -> b ...')
 
             # contrastive learning
@@ -1133,7 +1240,10 @@ class ContrastiveRLTrainer(Module):
                 past_action,
                 discount = discount_cond,
                 delta_times = delta_times,
-                raw_discount = discount
+                raw_discount = discount,
+                survival_mass = survival_mass,
+                survival_target = survival_target,
+                survival_weight = survival_weight
             )
 
             loss_item = loss.item()
@@ -1180,7 +1290,10 @@ class ActorTrainer(Module):
         num_discrete_actions: int | None = None,
         normalize_q_values = True,
         target_goal_prob = 0.5,
-        action_adapter = None
+        action_adapter = None,
+        survival_encoder: Module | None = None,
+        survival_penalty_weight = 1.,
+        survival_eps = 1e-6
     ):
         super().__init__()
 
@@ -1188,6 +1301,7 @@ class ActorTrainer(Module):
         assert not exists(num_discrete_actions) or num_discrete_actions >= 1
         assert 0. <= target_goal_prob <= 1.
         assert action_entropy_loss_weight >= 0.
+        assert survival_penalty_weight >= 0. and survival_eps > 0.
 
         has_action_entropy_loss = action_entropy_loss_weight > 0.
 
@@ -1197,6 +1311,9 @@ class ActorTrainer(Module):
         self.discount = discount
         self.discount_condition = default(condition_on_discount, discount_condition)
         self.discount_transform = discount_transform
+        self.survival_encoder = survival_encoder
+        self.survival_penalty_weight = survival_penalty_weight
+        self.survival_eps = survival_eps
 
         self.state_to_goal_fn = state_to_goal_fn
         self.state_to_actor_state_fn = state_to_actor_state_fn
@@ -1278,6 +1395,12 @@ class ActorTrainer(Module):
 
         goal_encoder.eval()
         encoder.eval()
+
+        survival_encoder = None
+        if exists(self.survival_encoder) and self.survival_penalty_weight > 0.:
+            survival_encoder = deepcopy(self.survival_encoder).to(device)
+            survival_encoder.requires_grad_(False)
+            survival_encoder.eval()
 
         if exists(target_goals):
             if not is_tensor(target_goals):
@@ -1367,7 +1490,8 @@ class ActorTrainer(Module):
                         critic_input.append(repeated_discount)
 
                     state_actions = cat(critic_input, dim = -1)
-                    encoded_state_actions = encoder(rearrange(state_actions, 'b a d -> (b a) d'))
+                    flat_state_actions = rearrange(state_actions, 'b a d -> (b a) d')
+                    encoded_state_actions = encoder(flat_state_actions)
                     encoded_state_actions = rearrange(encoded_state_actions, '(b a) d -> b a d', a = num_actions)
 
                     encoded_goal = goal_encoder(actor_goal)
@@ -1378,6 +1502,12 @@ class ActorTrainer(Module):
                         repeated_goals,
                         return_contrastive_score = True
                     )
+
+                    if exists(survival_encoder):
+                        surv_logits = squeeze_last_if_singleton(survival_encoder(flat_state_actions))
+                        surv_logits = rearrange(surv_logits, '(b a) -> b a', a = num_actions)
+                        surv_penalty = survival_distance_penalty(surv_logits.sigmoid(), eps = self.survival_eps)
+                        q_values = q_values - self.survival_penalty_weight * surv_penalty
 
                     if self.normalize_q_values:
                         q_values = z_score(q_values, dim = -1)
@@ -1410,7 +1540,8 @@ class ActorTrainer(Module):
                 if exists(batch_discount):
                     critic_input.append(batch_discount)
 
-                encoded_state_action = encoder(cat(critic_input, dim = -1))
+                critic_in = cat(critic_input, dim = -1)
+                encoded_state_action = encoder(critic_in)
 
                 with torch.no_grad():
                     encoded_goal = goal_encoder(actor_goal)
@@ -1421,7 +1552,13 @@ class ActorTrainer(Module):
                     return_contrastive_score = True
                 )
 
-                loss = -sim.mean()
+                dist = -sim
+
+                if exists(survival_encoder):
+                    surv_logits = squeeze_last_if_singleton(survival_encoder(critic_in))
+                    dist = dist + self.survival_penalty_weight * survival_distance_penalty(surv_logits.sigmoid(), eps = self.survival_eps)
+
+                loss = dist.mean()
 
                 if self.has_action_entropy_loss and exists(entropy_fn):
                     entropy = entropy_fn(action_logits)

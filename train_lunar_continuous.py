@@ -35,9 +35,12 @@ from torch_einops_utils import temp_eval
 from contrastive_rl_pytorch import (
     LatentRolloutContrastiveRL,
     MeanConcBetaActor,
+    calc_survival_targets,
+    extract_success_from_info,
     make_ema,
     sample_truncated_geometric,
-    separate_weight_decayable_params
+    separate_weight_decayable_params,
+    survived_from_gym
 )
 
 # constants
@@ -46,6 +49,17 @@ ENV_NAME = 'LunarLander-v3'
 DIM_STATE = 8
 DIM_ACTION = 2
 LANDING_GOAL = (0., 0., 0., 0., 0., 0., 1., 1.)  # x, y, vx, vy, angle, ang_vel, left_leg, right_leg
+
+# gymnasium wrapper exposing info['success'] on safe landing (vs crash / out-of-bounds)
+
+class LunarLanderSuccessWrapper(gym.Wrapper):
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info = dict(info)
+        unwrapped = self.env.unwrapped
+        crashed = bool(unwrapped.game_over) or abs(float(obs[0])) >= 1.0
+        info['success'] = bool(terminated and not crashed and not unwrapped.lander.awake)
+        return obs, reward, terminated, truncated, info
 
 # helpers
 
@@ -80,6 +94,18 @@ def clip_and_step(optimizer: AdamW | None, max_grad_norm: float):
     optimizer.step()
     optimizer.zero_grad(set_to_none = True)
 
+def survival_kwargs(surv, *, prefix: str = '', use_mass: bool = False) -> dict:
+    if not exists(surv):
+        return dict()
+
+    kw = {
+        f'{prefix}survival_target': surv.survival_target,
+        f'{prefix}survival_weight': surv.survival_weight
+    }
+    if use_mass:
+        kw[f'{prefix}survival_mass'] = surv.survival_mass
+    return kw
+
 # episode replay buffer (stores T + 1 states including terminal landing states)
 
 class EpisodeReplayBuffer:
@@ -99,10 +125,19 @@ class EpisodeReplayBuffer:
         self.states = torch.zeros((max_episodes, max_len, dim_state), dtype = torch.float32, device = self.device)
         self.actions = torch.zeros((max_episodes, max_len - 1, dim_action), dtype = torch.float32, device = self.device)
         self.lens = torch.zeros((max_episodes,), dtype = torch.long, device = self.device)
+        self.survived = torch.ones((max_episodes,), dtype = torch.bool, device = self.device)
+        self.truncated = torch.zeros((max_episodes,), dtype = torch.bool, device = self.device)
         self.ptr = 0
         self.size = 0
 
-    def add_episode(self, states_np: np.ndarray, actions_np: np.ndarray):
+    def add_episode(
+        self,
+        states_np: np.ndarray,
+        actions_np: np.ndarray,
+        *,
+        survived: bool = True,
+        truncated: bool = False
+    ):
         length = min(len(actions_np), self.max_len - 1)
         if length < 2:
             return
@@ -113,6 +148,8 @@ class EpisodeReplayBuffer:
         self.states[idx, :length + 1] = torch.as_tensor(states_np[:length + 1], dtype = torch.float32, device = self.device)
         self.actions[idx, :length] = torch.as_tensor(actions_np[:length], dtype = torch.float32, device = self.device)
         self.lens[idx] = length
+        self.survived[idx] = bool(survived)
+        self.truncated[idx] = bool(truncated)
         self.ptr = (self.ptr + 1) % self.max_episodes
         self.size = min(self.size + 1, self.max_episodes)
 
@@ -126,14 +163,55 @@ class EpisodeReplayBuffer:
         ep_uniform = torch.randint(0, self.size, (batch_size - n_recent,), device = self.device)
         return cat((ep_recent, ep_uniform), dim = 0)
 
-    def sample_crl_batch(self, batch_size: int, discount: float = 0.99, recent_frac: float = 0.):
+    def sample_crl_batch(
+        self,
+        batch_size: int,
+        discount: float = 0.99,
+        recent_frac: float = 0.,
+        *,
+        with_survival: bool = False,
+        state_level: bool = False,
+        censor_truncated: bool = True,
+        monte_carlo_survival: bool = False
+    ):
         ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
         lens = self.lens[ep_idx]
         t = sample_randint_upto(lens)
-        delta = sample_truncated_geometric(lens - t, discount, device = self.device)
-        return self.states[ep_idx, t], self.actions[ep_idx, t], self.states[ep_idx, t + delta]
+        rem = lens - t
 
-    def sample_wm_sequence(self, batch_size: int, horizon: int = 8, discount: float = 0.99, recent_frac: float = 0.35):
+        if not with_survival:
+            delta = sample_truncated_geometric(rem, discount, device = self.device)
+            return self.states[ep_idx, t], self.actions[ep_idx, t], self.states[ep_idx, t + delta], None
+
+        ep_survived = self.survived[ep_idx]
+        ep_truncated = self.truncated[ep_idx]
+
+        # exclude post-failure terminal state from positive future goals
+        goal_rem = torch.where(~ep_survived, (rem - 1).clamp(min = 1), rem)
+        delta = sample_truncated_geometric(goal_rem, discount, device = self.device)
+
+        surv = calc_survival_targets(
+            rem,
+            survived = ep_survived,
+            discount = discount,
+            truncated = ep_truncated,
+            state_level = state_level,
+            monte_carlo = monte_carlo_survival,
+            censor_truncated = censor_truncated
+        )
+        return self.states[ep_idx, t], self.actions[ep_idx, t], self.states[ep_idx, t + delta], surv
+
+    def sample_wm_sequence(
+        self,
+        batch_size: int,
+        horizon: int = 8,
+        discount: float = 0.99,
+        recent_frac: float = 0.35,
+        *,
+        with_survival: bool = False,
+        censor_truncated: bool = True,
+        monte_carlo_survival: bool = False
+    ):
         ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
         lens = self.lens[ep_idx]
 
@@ -151,14 +229,36 @@ class EpisodeReplayBuffer:
 
         valid_wm = t_seq_raw[:, 1:] <= lens_col
 
-        # single geometric future goal per trajectory (exact memoryless property across all k < delta)
-
-        delta = sample_truncated_geometric(lens - t0, discount, device = self.device)
-        fut_t = t0 + delta
-        valid_crl = t_seq_raw[:, 1:] < rearrange(fut_t, 'b -> b 1')
-
         ep_col = rearrange(ep_idx, 'b -> b 1')
-        return self.states[ep_col, t_seq], self.actions[ep_col, t_act], self.states[ep_idx, fut_t], valid_wm, valid_crl
+
+        if not with_survival:
+            # single geometric future goal per trajectory (exact memoryless property across all k < delta)
+            delta = sample_truncated_geometric(lens - t0, discount, device = self.device)
+            fut_t = t0 + delta
+            valid_crl = t_seq_raw[:, 1:] < rearrange(fut_t, 'b -> b 1')
+            return self.states[ep_col, t_seq], self.actions[ep_col, t_act], self.states[ep_idx, fut_t], valid_wm, valid_crl, None
+
+        ep_survived = self.survived[ep_idx]
+        ep_truncated = self.truncated[ep_idx]
+
+        goal_rem = torch.where(~ep_survived, (lens - t0 - 1).clamp(min = 1), lens - t0)
+        delta = sample_truncated_geometric(goal_rem, discount, device = self.device)
+        fut_t = t0 + delta
+        max_valid_t = torch.where(~ep_survived, lens - 1, lens)
+        valid_crl = (t_seq_raw[:, 1:] < rearrange(fut_t, 'b -> b 1')) & (t_seq_raw[:, 1:] <= rearrange(max_valid_t, 'b -> b 1'))
+
+        # pred_hiddens[:, k] predicts s_{t0 + k + 1}, which has transition survival target Z(s_{t0 + k}, a_{t0 + k})
+        step_rem = (lens_col - t_seq_raw[:, :-1]).clamp(min = 1)
+        seq_surv = calc_survival_targets(
+            step_rem,
+            survived = repeat(ep_survived, 'b -> b k', k = horizon),
+            discount = discount,
+            truncated = repeat(ep_truncated, 'b -> b k', k = horizon),
+            state_level = False,
+            monte_carlo = monte_carlo_survival,
+            censor_truncated = censor_truncated
+        )
+        return self.states[ep_col, t_seq], self.actions[ep_col, t_act], self.states[ep_idx, fut_t], valid_wm, valid_crl, seq_surv
 
     def sample_states(self, batch_size: int, recent_frac: float = 0.) -> Tensor:
         ep_idx = self._sample_episodes(batch_size, recent_frac = recent_frac)
@@ -183,7 +283,14 @@ class VectorizedCollector:
         self.replay_buffer = replay_buffer
         self.explore_random_goal_prob = explore_random_goal_prob
 
-        self.envs = gym.make_vec(ENV_NAME, num_envs = num_envs, vectorization_mode = 'sync', continuous = True, max_episode_steps = max_timesteps)
+        self.envs = gym.make_vec(
+            ENV_NAME,
+            num_envs = num_envs,
+            vectorization_mode = 'sync',
+            continuous = True,
+            max_episode_steps = max_timesteps,
+            wrappers = [LunarLanderSuccessWrapper]
+        )
         self.obs, _ = self.envs.reset(seed = seed * 1000 + 7)
 
         self.ep_states = [[self.obs[i].copy()] for i in range(num_envs)]
@@ -211,8 +318,9 @@ class VectorizedCollector:
                 g_t = stack(self.ep_goals, dim = 0)
                 actions_np = act_fn(s_t, g_t, deterministic = False).cpu().numpy()
 
-            next_obs, rew, term, trunc, _ = self.envs.step(actions_np)
+            next_obs, rew, term, trunc, infos = self.envs.step(actions_np)
             done = term | trunc
+            survived_step = survived_from_gym(term, trunc, infos)
 
             for i in range(self.num_envs):
                 if self.prev_done[i]:
@@ -228,7 +336,12 @@ class VectorizedCollector:
                 self.env_steps += 1
 
                 if done[i]:
-                    self.replay_buffer.add_episode(np.asarray(self.ep_states[i]), np.asarray(self.ep_actions[i]))
+                    self.replay_buffer.add_episode(
+                        np.asarray(self.ep_states[i]),
+                        np.asarray(self.ep_actions[i]),
+                        survived = bool(survived_step[i]),
+                        truncated = bool(trunc[i] and not term[i])
+                    )
                     self.recent_returns.append(self.ep_returns[i])
                     self.total_eps += 1
 
@@ -249,13 +362,22 @@ def evaluate(
     max_timesteps: int = 500,
     seed: int = 10_000
 ) -> dict:
-    envs = gym.make_vec(ENV_NAME, num_envs = num_episodes, vectorization_mode = 'sync', continuous = True, max_episode_steps = max_timesteps)
+    envs = gym.make_vec(
+        ENV_NAME,
+        num_envs = num_episodes,
+        vectorization_mode = 'sync',
+        continuous = True,
+        max_episode_steps = max_timesteps,
+        wrappers = [LunarLanderSuccessWrapper]
+    )
     obs, _ = envs.reset(seed = seed)
     g_batch = repeat(target_goal, 'd -> b d', b = num_episodes)
 
     finished = np.zeros(num_episodes, dtype = bool)
     returns = np.zeros(num_episodes, dtype = np.float64)
     lengths = np.zeros(num_episodes, dtype = np.int64)
+    survived = np.zeros(num_episodes, dtype = bool)
+    succeeded = np.zeros(num_episodes, dtype = bool)
 
     for _ in range(max_timesteps):
         if finished.all():
@@ -263,11 +385,19 @@ def evaluate(
 
         s_t = torch.as_tensor(obs, dtype = torch.float32, device = target_goal.device)
         actions = act_fn(s_t, g_batch, deterministic = True).cpu().numpy()
-        obs, rew, term, trunc, _ = envs.step(actions)
+        obs, rew, term, trunc, infos = envs.step(actions)
 
         active = ~finished
         returns[active] += rew[active]
         lengths[active] += 1
+
+        just_done = active & (term | trunc)
+        if just_done.any():
+            surv_step = survived_from_gym(term, trunc, infos)
+            succ_step = np.asarray(extract_success_from_info(infos, num_envs = num_episodes), dtype = bool)
+            survived[just_done] = surv_step[just_done]
+            succeeded[just_done] = succ_step[just_done]
+
         finished |= (term | trunc)
 
     envs.close()
@@ -276,6 +406,8 @@ def evaluate(
         std_return = float(np.std(returns)),
         land_200 = float(np.mean(returns >= 200.)),
         land_100 = float(np.mean(returns >= 100.)),
+        survive_rate = float(np.mean(survived)),
+        success_rate = float(np.mean(succeeded)),
         mean_len = float(np.mean(lengths))
     )
 
@@ -360,6 +492,15 @@ def main(
     imag_latent_noise: float = 0.,
     median_grad_clip: bool = False,
     max_grad_norm: float = 1.,
+    predict_survival: bool = False,
+    mass_weighted_infonce: bool = False,
+    survival_loss_weight: float = 1.,
+    survival_penalty_weight: float = 1.,
+    survival_eps: float = 1e-6,
+    survival_depth: int = 3,
+    censor_truncated: bool = True,
+    monte_carlo_survival: bool = False,
+    detach_survival_hidden: bool = True,
     eval_every_steps: int = 10_000,
     eval_episodes: int = 24,
     target_return: float | None = None,
@@ -406,7 +547,13 @@ def main(
         actor_entropy_weight = actor_entropy_weight,
         bptt_grad_decay = bptt_grad_decay,
         imag_latent_noise = imag_latent_noise,
-        median_grad_clip = median_grad_clip
+        median_grad_clip = median_grad_clip,
+        predict_survival = predict_survival,
+        survival_loss_weight = survival_loss_weight,
+        survival_penalty_weight = survival_penalty_weight,
+        survival_eps = survival_eps,
+        survival_depth = survival_depth,
+        detach_survival_hidden = detach_survival_hidden
     ).to(device)
 
     actor = MeanConcBetaActor(crl.actor_input_dim, DIM_ACTION, dim_hidden = dim_hidden, depth = depth).to(device)
@@ -427,21 +574,37 @@ def main(
 
     def update_representation(num_updates: int):
         if num_updates <= 0:
-            return 0., 0., 0.
+            return 0., 0., 0., 0.
 
         crl.train()
         last = None
 
         for _ in range(num_updates):
-            s_b, a_b, g_b = replay_buffer.sample_crl_batch(batch_size, discount = discount, recent_frac = recent_frac * 0.5)
+            s_b, a_b, g_b, surv_0 = replay_buffer.sample_crl_batch(
+                batch_size,
+                discount = discount,
+                recent_frac = recent_frac * 0.5,
+                with_survival = predict_survival,
+                state_level = model_based,
+                censor_truncated = censor_truncated,
+                monte_carlo_survival = monte_carlo_survival
+            )
+            surv_kw = survival_kwargs(surv_0, use_mass = mass_weighted_infonce)
 
             if model_based:
-                seq_s, seq_a, g_fut, v_wm, v_crl = replay_buffer.sample_wm_sequence(
-                    batch_size, horizon = wm_horizon, discount = discount, recent_frac = recent_frac
+                seq_s, seq_a, g_fut, v_wm, v_crl, surv_seq = replay_buffer.sample_wm_sequence(
+                    batch_size,
+                    horizon = wm_horizon,
+                    discount = discount,
+                    recent_frac = recent_frac,
+                    with_survival = predict_survival,
+                    censor_truncated = censor_truncated,
+                    monte_carlo_survival = monte_carlo_survival
                 )
-                losses = crl.representation_loss(s_b, g_b, seq_s, seq_a, g_fut, valid_wm = v_wm, valid_crl = v_crl)
+                surv_kw.update(survival_kwargs(surv_seq, prefix = 'seq_', use_mass = mass_weighted_infonce))
+                losses = crl.representation_loss(s_b, g_b, seq_s, seq_a, g_fut, valid_wm = v_wm, valid_crl = v_crl, **surv_kw)
             else:
-                losses = crl.representation_loss(s_b, g_b, past_action = a_b)
+                losses = crl.representation_loss(s_b, g_b, past_action = a_b, **surv_kw)
 
             losses.total.backward()
             clip_and_step(repr_opt, max_grad_norm)
@@ -449,11 +612,12 @@ def main(
             crl.update_ema()
             last = losses
 
-        return float(last.crl), float(last.wm), float(last.rollout_crl)
+        surv_val = float(last.survival) if exists(last.survival) else 0.
+        return float(last.crl), float(last.wm), float(last.rollout_crl), surv_val
 
     def update_actor(num_updates: int):
         if num_updates <= 0:
-            return 0., 0., 0.
+            return 0., 0., 0., 0., 0.
 
         actor.train()
         target_batch = repeat(target_goal, 'd -> b d', b = batch_size)
@@ -480,7 +644,9 @@ def main(
             ema_actor.update()
             last = out
 
-        return float(last.dist_first), float(last.dist_last), float(last.entropy)
+        surv_p = float(last.survival_prob) if exists(last.survival_prob) else 0.
+        surv_pen = float(last.survival_penalty) if exists(last.survival_penalty) else 0.
+        return float(last.dist_first), float(last.dist_last), float(last.entropy), surv_p, surv_pen
 
     # warmup and pretraining
 
@@ -499,11 +665,13 @@ def main(
     next_eval = eval_every_steps
     best_ckpt_path = ckpt_dir / 'best.pt'
     mode_tag = f'recirc-H{horizon}' if model_based else 'model-free'
+    if predict_survival:
+        mode_tag = f'{mode_tag}+surv'
 
     while collector.env_steps < total_env_steps:
         collector.collect(online_act, vec_steps_per_iter)
-        crl_loss, wm_loss, rcrl_loss = update_representation(repr_updates_per_iter)
-        d1, dH, ent = update_actor(actor_updates_per_iter)
+        crl_loss, wm_loss, rcrl_loss, surv_loss = update_representation(repr_updates_per_iter)
+        d1, dH, ent, surv_p, surv_pen = update_actor(actor_updates_per_iter)
 
         if collector.env_steps < next_eval and collector.env_steps < total_env_steps:
             continue
@@ -517,6 +685,9 @@ def main(
             crl_loss = crl_loss,
             wm_loss = wm_loss,
             rollout_crl = rcrl_loss,
+            surv_loss = surv_loss,
+            surv_prob = surv_p,
+            surv_penalty = surv_pen,
             dist_first = d1,
             dist_last = dH,
             entropy = ent,
@@ -524,11 +695,13 @@ def main(
         )
         history.append(row)
 
+        surv_str = f' | surv_bce {surv_loss:.3f} pZ {surv_p:.2f} pen {surv_pen:.2f}' if predict_survival else ''
         print(
             f'[{mode_tag}] steps {collector.env_steps:6d} (ep {collector.total_eps:3d}, {row["elapsed_sec"]:5.1f}s) | '
             f'eval {ev["mean_return"]:+6.1f} ± {ev["std_return"]:5.1f} '
-            f'(200+: {ev["land_200"] * 100:3.0f}%, 100+: {ev["land_100"] * 100:3.0f}%, len: {ev["mean_len"]:3.0f}) | '
-            f'crl {crl_loss:.2f} wm {wm_loss:.4f} d {d1:.2f}->{dH:.2f}',
+            f'(200+: {ev["land_200"] * 100:3.0f}%, 100+: {ev["land_100"] * 100:3.0f}%, '
+            f'surv: {ev["survive_rate"] * 100:3.0f}%, land: {ev["success_rate"] * 100:3.0f}%, len: {ev["mean_len"]:3.0f}) | '
+            f'crl {crl_loss:.2f} wm {wm_loss:.4f} d {d1:.2f}->{dH:.2f}{surv_str}',
             flush = True
         )
 
@@ -549,6 +722,9 @@ def main(
 
     summary = dict(
         model_based = model_based,
+        predict_survival = predict_survival,
+        mass_weighted_infonce = mass_weighted_infonce if predict_survival else False,
+        survival_penalty_weight = survival_penalty_weight if predict_survival else 0.,
         horizon = horizon,
         wm_horizon = wm_horizon,
         residual = residual,
@@ -559,6 +735,8 @@ def main(
         final_eval = history[-1]['mean_return'],
         auc_eval = float(np.mean([r['mean_return'] for r in history])),
         peak_land_200 = max(r['land_200'] for r in history),
+        peak_survive_rate = max(r['survive_rate'] for r in history),
+        peak_success_rate = max(r['success_rate'] for r in history),
         history = history
     )
 

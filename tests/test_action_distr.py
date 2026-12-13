@@ -16,7 +16,7 @@ def make_adapter(kind, action_repr):
         return CategoricalActionAdapter(4, action_repr = action_repr)
 
     if kind == 'mean_conc_beta':
-        pytest.importorskip('mean_conc_beta')
+        pytest.importorskip('mean_conc_beta', exc_type = ImportError)
 
         from mean_conc_beta import Beta
         return MeanConcBetaActionAdapter(

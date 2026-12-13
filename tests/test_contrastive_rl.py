@@ -126,7 +126,7 @@ def test_temporal_distance_critic(var_traj_len, repetition_factor, goal_discount
     assert torch.isfinite(torch.tensor(actor_loss))
 
 @param('use_sigmoid', (False, True))
-def test_traditional_crl(use_sigmoid):
+def test_traditional_crl(use_sigmoid, tmp_path):
     import torch.nn.functional as F
     from contrastive_rl_pytorch import ContrastiveRLTrainer, ContrastiveLearning, SigmoidContrastiveLearning
     from x_mlps_pytorch.residual_normed_mlp import ResidualNormedMLP
@@ -146,10 +146,10 @@ def test_traditional_crl(use_sigmoid):
 
     trainer(trajectories, 100, lens = torch.randint(384, 512, (256,)), actions = actions)
 
-    torch.save(encoder.state_dict(), './trained.pt')
+    torch.save(encoder.state_dict(), tmp_path / 'trained.pt')
 
 @param('use_sigmoid', (False, True))
-def test_train_policy(use_sigmoid):
+def test_train_policy(use_sigmoid, tmp_path):
     from contrastive_rl_pytorch import ActorTrainer, ContrastiveLearning, SigmoidContrastiveLearning
 
     from x_mlps_pytorch.residual_normed_mlp import ResidualNormedMLP
@@ -171,7 +171,7 @@ def test_train_policy(use_sigmoid):
 
     actor_trainer(trajectories, 16, lens = lens)
 
-    torch.save(actor.state_dict(), './trained-actor.pt')
+    torch.save(actor.state_dict(), tmp_path / 'trained-actor.pt')
 
 def test_readme():
     import torch
@@ -1196,4 +1196,159 @@ def test_latent_rollout_contrastive_rl(residual, recirc_op, weight_mode, median_
 
     act = crl.act(actor, s[0], g[0], deterministic = True)
     assert act.shape == (dim_action,) and (act.abs() <= 1.).all()
+
+
+# Safe-CRL (Arrive and Survive, Li et al. 2026)
+
+def test_gym_survival_signal_and_targets():
+    import numpy as np
+    from contrastive_rl_pytorch import (
+        survived_from_gym,
+        calc_survival_targets,
+        survival_distance_penalty
+    )
+
+    # survived = info['success'/'is_success'] or (truncated and not terminated)
+
+    assert not survived_from_gym(True, False, {})
+    assert survived_from_gym(True, False, {'success': True})
+    assert survived_from_gym(True, False, {'is_success': True})
+    assert survived_from_gym(False, True, {'success': False})
+    assert not survived_from_gym(True, True, {'success': False})   # crash on TimeLimit step
+
+    # vectorized Gymnasium dict with _success / _is_success masks
+
+    term = np.array([True, True, False, True])
+    trunc = np.array([False, False, True, True])
+    infos = {'is_success': np.array([False, True, False, True]), '_is_success': np.array([True, True, True, False])}
+    assert np.array_equal(survived_from_gym(term, trunc, infos), np.array([False, True, True, False]))
+
+    # survival mass & targets: failed -> 1 - gamma^(L - 1), succeeded -> 1, truncated -> right-censored weight
+
+    gamma = 0.9
+    out = calc_survival_targets(
+        torch.tensor([1, 2, 5, 5]),
+        survived = torch.tensor([False, False, True, True]),
+        truncated = torch.tensor([False, False, False, True]),
+        discount = gamma
+    )
+    assert torch.allclose(out.survival_mass, torch.tensor([0., 1. - gamma, 1., 1.]), atol = 1e-6)
+    assert torch.allclose(out.survival_weight, torch.tensor([1., 1., 1., 1. - gamma ** 5]), atol = 1e-6)
+
+    # -log(prob_survival + eps) penalty decreases monotonically with survival probability
+
+    pen = survival_distance_penalty(torch.tensor([0., 0.5, 1.]), eps = 1e-6)
+    assert torch.isfinite(pen).all() and pen[0] > pen[1] > pen[2]
+
+
+@param('discrete', (False, True))
+@param('mass_weighted_infonce', (False, True))
+def test_survival_crl_e2e(discrete, mass_weighted_infonce):
+    from contrastive_rl_pytorch import (
+        ContrastiveLearning,
+        ContrastiveRLTrainer,
+        ActorTrainer,
+        SurvivalPredictor
+    )
+    from x_mlps_pytorch import MLP
+
+    dim_state, dim_action, dim_embed = 8, 4, 16
+    encoder = MLP(dim_state + dim_action, 32, dim_embed)
+    goal_encoder = MLP(dim_state, 32, dim_embed)
+    actor = MLP(dim_state * 2, 32, dim_action)
+    survival_encoder = SurvivalPredictor(dim_state + dim_action, dim_hidden = 32, depth = 2)
+    cl = ContrastiveLearning(l2norm_embed = False, use_euclidean = True, symmetric = False, lse_reg_weight = 0.1)
+
+    critic_trainer = ContrastiveRLTrainer(
+        encoder,
+        goal_encoder,
+        batch_size = 8,
+        repetition_factor = 1,
+        cpu = True,
+        contrastive_learn = cl,
+        survival_encoder = survival_encoder,
+        mass_weighted_infonce = mass_weighted_infonce
+    )
+
+    actor_trainer = ActorTrainer(
+        actor,
+        encoder,
+        goal_encoder,
+        batch_size = 8,
+        num_discrete_actions = dim_action if discrete else None,
+        cpu = True,
+        contrastive_learn = cl,
+        survival_encoder = survival_encoder
+    )
+
+    trajs = torch.randn(16, 20, dim_state)
+    actions = torch.nn.functional.one_hot(torch.randint(0, dim_action, (16, 20)), dim_action).float()
+    lens = torch.randint(5, 20, (16,))
+    terminated = torch.tensor([True] * 12 + [False] * 4)
+    success = torch.tensor([True] * 4 + [False] * 12)
+
+    before = [p.clone() for p in survival_encoder.parameters()]
+    c_loss = critic_trainer(trajs, 2, lens = lens, actions = actions, terminated = terminated, truncated = ~terminated, success = success, pbar = False)
+    assert torch.isfinite(torch.tensor(c_loss))
+    assert any(not torch.allclose(a, b) for a, b in zip(before, survival_encoder.parameters()))
+
+    snap = [p.clone() for p in survival_encoder.parameters()]
+    a_loss = actor_trainer(trajs, 2, lens = lens, target_goals = torch.zeros(dim_state), sample_fn = None if discrete else torch.tanh, pbar = False)
+    assert torch.isfinite(torch.tensor(a_loss))
+    assert all(torch.allclose(a, b) for a, b in zip(snap, survival_encoder.parameters()))
+
+
+@param('model_based', (False, True))
+def test_latent_rollout_survival_e2e(model_based):
+    from contrastive_rl_pytorch import (
+        LatentRolloutContrastiveRL,
+        MeanConcBetaActor,
+        calc_survival_targets
+    )
+
+    batch, horizon, wm_horizon = 8, 4, 3
+    dim_state, dim_action, dim_hidden, dim_embed = 8, 2, 32, 16
+
+    crl = LatentRolloutContrastiveRL(
+        dim_state = dim_state,
+        dim_action = dim_action,
+        model_based = model_based,
+        horizon = horizon,
+        dim_hidden = dim_hidden,
+        dim_embed = dim_embed,
+        depth = 3,
+        predict_survival = True
+    )
+    actor = MeanConcBetaActor(crl.actor_input_dim, dim_action, dim_hidden = dim_hidden, depth = 2)
+
+    s, g = torch.randn(batch, dim_state), torch.randn(batch, dim_state)
+    a = torch.randn(batch, dim_action).clamp(-1., 1.)
+    seq_s = torch.randn(batch, wm_horizon + 1, dim_state)
+    seq_a = torch.randn(batch, wm_horizon, dim_action).clamp(-1., 1.)
+    survived = torch.tensor([False, False, False, False, True, True, True, True])
+
+    surv_0 = calc_survival_targets(torch.randint(1, 20, (batch,)), survived = survived, state_level = model_based)
+    surv_seq = calc_survival_targets(torch.randint(1, 20, (batch, wm_horizon)), survived = survived[:, None].expand(batch, wm_horizon))
+
+    losses = crl.representation_loss(
+        s, g, seq_s, seq_a, g,
+        past_action = a,
+        survival_mass = surv_0.survival_mass,
+        survival_target = surv_0.survival_target,
+        survival_weight = surv_0.survival_weight,
+        seq_survival_target = surv_seq.survival_target,
+        seq_survival_weight = surv_seq.survival_weight
+    )
+    losses.total.backward()
+    assert torch.isfinite(losses.total) and torch.isfinite(losses.survival)
+    assert sum(p.grad.norm().item() for p in crl.survival_head.parameters() if p.grad is not None) > 0.
+
+    crl.zero_grad()
+    actor.zero_grad()
+    out = crl.actor_loss(actor, s, g)
+    out.loss.backward()
+    assert torch.isfinite(out.loss) and 0. <= out.survival_prob.item() <= 1.
+    assert sum(p.grad.norm().item() for p in actor.parameters() if p.grad is not None) > 0.
+    assert sum(p.grad.norm().item() for p in crl.survival_head.parameters() if p.grad is not None) == 0.
+
 

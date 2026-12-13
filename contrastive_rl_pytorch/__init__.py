@@ -54,6 +54,17 @@ from contrastive_rl_pytorch.latent_world_model import (
     separate_weight_decayable_params
 )
 
+from contrastive_rl_pytorch.survival import (
+    SurvivalTargets,
+    SurvivalPredictor,
+    extract_success_from_info,
+    is_catastrophic_failure,
+    survived_from_gym,
+    calc_survival_targets,
+    survival_distance_penalty,
+    survival_bce_loss
+)
+
 __all__ = [
     'BaseContrastiveLearning',
     'ContrastiveLearning',
@@ -98,5 +109,13 @@ __all__ = [
     'sample_truncated_geometric',
     'sample_truncated_geometric_time',
     'sample_discount',
-    'default_discount_transform'
+    'default_discount_transform',
+    'SurvivalTargets',
+    'SurvivalPredictor',
+    'extract_success_from_info',
+    'is_catastrophic_failure',
+    'survived_from_gym',
+    'calc_survival_targets',
+    'survival_distance_penalty',
+    'survival_bce_loss'
 ]

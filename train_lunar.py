@@ -38,8 +38,10 @@ from contrastive_rl_pytorch import (
     ContrastiveLearning,
     SigmoidContrastiveLearning,
     FactorizedActionEncoder,
+    SurvivalPredictor,
     sample_random_state,
-    default_discount_transform
+    default_discount_transform,
+    survived_from_gym
 )
 
 from x_mlps_pytorch import AttnResidualNormedMLP
@@ -55,6 +57,15 @@ def default(v, d):
 
 def divisible_by(num, den):
     return (num % den) == 0
+
+class LunarLanderSuccessWrapper(gym.Wrapper):
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info = dict(info)
+        unwrapped = self.env.unwrapped
+        crashed = bool(unwrapped.game_over) or abs(float(obs[0])) >= 1.0
+        info['success'] = bool(terminated and not crashed and not unwrapped.lander.awake)
+        return obs, reward, terminated, truncated, info
 
 # main
 
@@ -101,6 +112,13 @@ def main(
     action_entropy_loss_weight = 0.01,
     factorized_critic = False,
     factorized_norm = 'none',
+    predict_survival = False,
+    mass_weighted_infonce = False,
+    survival_dim = 256,
+    survival_depth = 3,
+    survival_loss_weight = 1.,
+    survival_penalty_weight = 1.,
+    survival_eps = 1e-6,
     save_checkpoint_every = 200,
     checkpoint_folder = './checkpoints-lunar',
     reward_json_path = './lunar_rewards.json',
@@ -123,7 +141,7 @@ def main(
     should_render = exists(render_every_eps) and render_every_eps > 0
     render_mode = 'rgb_array' if should_render else None
 
-    env = gym.make('LunarLander-v3', render_mode = render_mode)
+    env = LunarLanderSuccessWrapper(gym.make('LunarLander-v3', render_mode = render_mode))
 
     if should_render:
         env = gym.wrappers.RecordVideo(
@@ -150,6 +168,10 @@ def main(
             reward = ('float', 1),
             action_hard_one_hot = ('float', dim_action)
         ),
+        meta_fields = dict(
+            survived = 'bool',
+            truncated = 'bool'
+        ),
         circular = True,
         overwrite = True
     )
@@ -164,21 +186,26 @@ def main(
         for ep in range(num_demo_episodes):
             s, _ = env.reset(seed = seed + 1000 + ep)
             demo_states, demo_actions = [], []
+            ep_survived, ep_truncated = True, False
             while True:
                 a = heuristic(env.unwrapped, s)
                 if np.random.rand() < 0.05:
                     a = np.random.randint(0, dim_action)
-                next_s, r, term, trunc, _ = env.step(a)
+                next_s, r, term, trunc, info = env.step(a)
                 demo_states.append(s)
                 demo_actions.append(F.one_hot(tensor(a), num_classes = dim_action).float())
                 s = next_s
                 if term or trunc:
+                    ep_survived = bool(survived_from_gym(term, trunc, info))
+                    ep_truncated = bool(trunc and not term)
                     break
             if len(demo_states) >= 2:
                 replay_buffer.store_episode(
-                    state = demo_states,
-                    reward = [1.] * len(demo_states),
-                    action_hard_one_hot = torch.stack(demo_actions).numpy()
+                    state = np.asarray(demo_states, dtype = np.float32),
+                    reward = np.ones((len(demo_states), 1), dtype = np.float32),
+                    action_hard_one_hot = torch.stack(demo_actions).numpy(),
+                    survived = ep_survived,
+                    truncated = ep_truncated
                 )
 
     # models
@@ -231,6 +258,11 @@ def main(
         use_rmsnorm = use_rmsnorm
     )
 
+    survival_encoder = (
+        SurvivalPredictor(dim_state + dim_action + dim_discount, dim_hidden = survival_dim, depth = survival_depth)
+        if predict_survival else None
+    )
+
     # contrastive learning module
 
     if temporal_distance_regularization:
@@ -271,7 +303,10 @@ def main(
         discount_condition = discount_condition,
         discount_transform = default_discount_transform if discount_condition else (lambda t: t),
         cpu = cpu,
-        contrastive_learn = contrastive_learn
+        contrastive_learn = contrastive_learn,
+        survival_encoder = survival_encoder,
+        survival_loss_weight = survival_loss_weight,
+        mass_weighted_infonce = mass_weighted_infonce
     )
 
     actor_trainer = ActorTrainer(
@@ -290,7 +325,10 @@ def main(
         contrastive_learn = contrastive_learn,
         action_entropy_loss_weight = action_entropy_loss_weight,
         normalize_q_values = True,
-        target_goal_prob = 0.5
+        target_goal_prob = 0.5,
+        survival_encoder = survival_encoder,
+        survival_penalty_weight = survival_penalty_weight,
+        survival_eps = survival_eps
     )
 
     device = actor_trainer.device
@@ -331,6 +369,7 @@ def main(
 
         states = []
         hard_one_hots = []
+        ep_survived, ep_truncated = True, False
 
         for _ in range(max_timesteps):
 
@@ -346,7 +385,7 @@ def main(
 
             action = actor_readout.sample(action_logits)
 
-            next_state, reward, terminated, truncated, _ = env.step(action.cpu().numpy())
+            next_state, reward, terminated, truncated, info = env.step(action.cpu().numpy())
 
             states.append(state)
             hard_one_hots.append(F.one_hot(action.long(), num_classes = dim_action).float().detach().cpu())
@@ -357,6 +396,8 @@ def main(
             done = truncated or terminated
 
             if done:
+                ep_survived = bool(survived_from_gym(terminated, truncated, info))
+                ep_truncated = bool(truncated and not terminated)
                 break
 
             state = next_state
@@ -365,9 +406,11 @@ def main(
 
         if len(states) >= 2:
             replay_buffer.store_episode(
-                state = states,
-                reward = [1.] * len(states),
-                action_hard_one_hot = torch.stack(hard_one_hots).numpy()
+                state = np.asarray(states, dtype = np.float32),
+                reward = np.ones((len(states), 1), dtype = np.float32),
+                action_hard_one_hot = torch.stack(hard_one_hots).numpy(),
+                survived = ep_survived,
+                truncated = ep_truncated
             )
 
         rolling_reward.append(cum_reward)
@@ -380,18 +423,21 @@ def main(
 
             data = replay_buffer.get_all_data(
                 fields = ['state', 'action_hard_one_hot'],
-                meta_fields = ['episode_lens']
+                meta_fields = ['episode_lens', 'survived', 'truncated']
             )
 
             trajectories = data['state']
             episode_lens = data['episode_lens']
+
+            surv_kw = dict(survived = data['survived'], truncated = data['truncated']) if predict_survival else dict()
 
             cl_loss = critic_trainer(
                 trajectories,
                 cl_train_steps,
                 lens = episode_lens,
                 actions = data['action_hard_one_hot'],
-                pbar = False
+                pbar = False,
+                **surv_kw
             )
 
             actor_loss = actor_trainer(

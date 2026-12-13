@@ -1,6 +1,6 @@
 [project]
 name = "contrastive-rl-pytorch"
-version = "0.8.0"
+version = "0.8.1"
 description = "Contrastive RL"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -66,10 +66,6 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["contrastive_rl_pytorch"]
-exclude = [
-    "contrastive_rl_pytorch/cqn.py",
-    "contrastive_rl_pytorch/coarse_to_fine.py",
-]
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -77,8 +73,4 @@ include = [
     "README.md",
     "LICENSE",
     "pyproject.toml",
-]
-exclude = [
-    "contrastive_rl_pytorch/cqn.py",
-    "contrastive_rl_pytorch/coarse_to_fine.py",
 ]
