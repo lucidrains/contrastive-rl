@@ -160,6 +160,18 @@ $ uv run train_lunar.py --cpu
 
 wait until 3-5k steps at least
 
+## experiments
+
+### microduck stereo-vision apartment navigation
+
+End-to-end stereo `VisionSimba` policy navigating a cluttered 6-room apartment with rigid-body contacts and fail-on-first-collision evaluation, combining hyperbolic geodesic [LatentRolloutContrastiveRL](https://arxiv.org/abs/2610.20009) with Safe-CRL survival barriers:
+
+<a href="./assets/microduck_apartment.mp4"><img src="./assets/microduck_apartment.webp" width="500px"></img></a>
+
+```shell
+$ uv run train_microduck_apartment.py
+```
+
 ## citations
 
 ```bibtex
