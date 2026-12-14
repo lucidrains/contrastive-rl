@@ -1387,4 +1387,191 @@ def test_actor_trainer_candidate_awr(use_survival, discount_condition, action_bo
     assert torch.isfinite(torch.tensor(loss)) and loss >= 0.
     assert any(not torch.allclose(a, b) for a, b in zip(before, actor.parameters()))
 
+@param('curvature', (0.1, 0.5, 1.0))
+def test_hyperboloid_math_and_gradients(curvature):
+    import math
+    from contrastive_rl_pytorch import (
+        HTCLinear,
+        HyperboloidHead,
+        hyperboloid_expmap_0,
+        hyperboloid_geodesic_dist,
+        hyperboloid_minkowski_inner
+    )
+
+    torch.manual_seed(0)
+
+    u = torch.randn(12, 8, dtype = torch.float64) * 1.2
+    v = torch.randn(12, 8, dtype = torch.float64) * 1.2
+
+    x = hyperboloid_expmap_0(u, curvature = curvature)
+    y = hyperboloid_expmap_0(v, curvature = curvature)
+
+    # expmap lands on the hyperboloid
+
+    expected_self_inner = torch.full((12,), -1. / curvature, dtype = torch.float64)
+    assert torch.allclose(hyperboloid_minkowski_inner(x, x), expected_self_inner, atol = 1e-10)
+
+    # geodesic distance matches direct arcosh formula and pairwise matches matrix diagonal
+
+    pairwise_dist = hyperboloid_geodesic_dist(x, y, curvature = curvature, all_pairs = False, smoothened = False)
+    matrix_dist = hyperboloid_geodesic_dist(x, y, curvature = curvature, all_pairs = True, smoothened = False)
+
+    inner = hyperboloid_minkowski_inner(x, y, all_pairs = True)
+    expected_dist = torch.acosh((-curvature * inner).clamp(min = 1.)) / math.sqrt(curvature)
+
+    assert torch.allclose(matrix_dist, expected_dist, atol = 1e-10)
+    assert torch.allclose(matrix_dist.diagonal(), pairwise_dist, atol = 1e-12)
+
+    # HTC layer and head stay on the manifold with finite gradients at origin and coincidence
+
+    htc = HTCLinear(8, 12, curvature = curvature)
+    assert htc(x.float()).shape == (12, 13)
+
+    origin = torch.zeros(4, 8, requires_grad = True)
+    points = torch.randn(4, 8, requires_grad = True)
+
+    head = HyperboloidHead(8, curvature = curvature, depth = 2)
+    h_origin, h_points = head(origin), head(points)
+
+    assert h_origin.shape == (4, 9)
+
+    manifold_rel_err = ((hyperboloid_minkowski_inner(h_points, h_points) + 1. / curvature) / h_points[:, 0].square()).abs().max()
+    assert manifold_rel_err < 1e-5
+
+    loss = (
+        hyperboloid_geodesic_dist(h_origin, h_points, curvature = curvature, all_pairs = True).sum()
+        + hyperboloid_geodesic_dist(h_points, h_points, curvature = curvature, all_pairs = False).sum()
+    )
+    loss.backward()
+
+    assert torch.isfinite(origin.grad).all()
+    assert torch.isfinite(points.grad).all()
+    assert origin.grad.abs().sum() > 0.
+
+@param('use_sigmoid', (False, True))
+@param('hyperbolic_depth', (0, 1))
+@param('hyperbolic_energy', ('geodesic', 'minkowski'))
+def test_hyperbolic_contrastive_rl_end_to_end(use_sigmoid, hyperbolic_depth, hyperbolic_energy):
+    from contrastive_rl_pytorch import (
+        ActorTrainer,
+        ContrastiveLearning,
+        ContrastiveRLTrainer,
+        ContrastiveWrapper,
+        SigmoidContrastiveLearning
+    )
+
+    dim_state, dim_action, dim_embed = 6, 2, 16
+
+    encoder = nn.Sequential(nn.Linear(dim_state + dim_action, 32), nn.SiLU(), nn.Linear(32, dim_embed))
+    goal_encoder = nn.Sequential(nn.Linear(dim_state, 32), nn.SiLU(), nn.Linear(32, dim_embed))
+    actor = nn.Sequential(nn.Linear(dim_state * 2, 32), nn.SiLU(), nn.Linear(32, dim_action), nn.Tanh())
+
+    hyp_kwargs = dict(
+        use_hyperbolic = True,
+        hyperbolic_curvature = 0.5,
+        hyperbolic_dim = dim_embed if hyperbolic_depth > 0 else None,
+        hyperbolic_depth = hyperbolic_depth,
+        hyperbolic_energy = hyperbolic_energy
+    )
+
+    if use_sigmoid:
+        contrastive_learn = SigmoidContrastiveLearning(**hyp_kwargs)
+    else:
+        contrastive_learn = ContrastiveLearning(lse_reg_weight = 0.1, **hyp_kwargs)
+
+    num_critic_params = sum(p.numel() for p in contrastive_learn.parameters())
+    assert num_critic_params == 0 if hyperbolic_depth == 0 else num_critic_params > 0
+
+    critic_trainer = ContrastiveRLTrainer(
+        encoder,
+        goal_encoder,
+        batch_size = 16,
+        repetition_factor = 2,
+        contrastive_learn = contrastive_learn,
+        cpu = True
+    )
+
+    actor_trainer = ActorTrainer(
+        actor,
+        encoder,
+        goal_encoder,
+        batch_size = 16,
+        contrastive_learn = contrastive_learn,
+        cpu = True
+    )
+
+    trajectories = torch.randn(16, 12, dim_state)
+    actions = torch.randn(16, 12, dim_action).clamp(-1., 1.)
+
+    critic_loss = critic_trainer(trajectories, 2, actions = actions, pbar = False)
+    actor_loss = actor_trainer(trajectories, 2, pbar = False)
+
+    assert torch.isfinite(torch.tensor(critic_loss))
+    assert torch.isfinite(torch.tensor(actor_loss))
+
+    wrapper = ContrastiveWrapper(encoder, contrastive_learn, future_encoder = goal_encoder)
+    distances = wrapper.distance_pairs(torch.randn(8, dim_state + dim_action), torch.randn(8, dim_state))
+
+    assert distances.shape == (8,)
+    assert torch.isfinite(distances).all()
+    assert (distances >= 0.).all()
+
+@param('model_based', (False, True))
+@param('distance_type', ('hyperbolic', 'hyperbolic_minkowski', 'dot', 'cosine', 'euclidean'))
+def test_latent_rollout_distance_types(model_based, distance_type):
+    from contrastive_rl_pytorch import LatentRolloutContrastiveRL, MeanConcBetaActor
+
+    def has_grad(module):
+        return any(p.grad is not None and p.grad.norm() > 0. for p in module.parameters())
+
+    batch, horizon, wm_horizon = 8, 3, 4
+    dim_state, dim_action, dim_hidden, dim_embed = 8, 2, 32, 16
+
+    crl = LatentRolloutContrastiveRL(
+        dim_state = dim_state,
+        dim_action = dim_action,
+        model_based = model_based,
+        horizon = horizon,
+        dim_hidden = dim_hidden,
+        dim_embed = dim_embed,
+        depth = 3,
+        distance_type = distance_type,
+        hyperbolic_curvature = 0.5,
+        hyperbolic_depth = 1
+    )
+    actor = MeanConcBetaActor(crl.actor_input_dim, dim_action, dim_hidden = dim_hidden, depth = 2)
+
+    states = torch.randn(batch, dim_state)
+    goals = torch.randn(batch, dim_state)
+    actions = torch.randn(batch, dim_action).clamp(-1., 1.)
+    seq_states = torch.randn(batch, wm_horizon + 1, dim_state)
+    seq_actions = torch.randn(batch, wm_horizon, dim_action).clamp(-1., 1.)
+
+    # representation step updates critic (including hyperbolic heads when enabled)
+
+    losses = crl.representation_loss(states, goals, seq_states, seq_actions, goals, past_action = actions)
+    losses.total.backward()
+
+    assert torch.isfinite(losses.total)
+    assert torch.isfinite(losses.crl)
+
+    is_hyperbolic = distance_type in ('hyperbolic', 'hyperbolic_minkowski')
+    if is_hyperbolic:
+        assert has_grad(crl.phi_hyp)
+        assert has_grad(crl.psi_hyp)
+
+    # actor step updates actor only and keeps hyperbolic critic heads frozen
+
+    crl.zero_grad()
+    actor.zero_grad()
+
+    actor_out = crl.actor_loss(actor, states, goals)
+    actor_out.loss.backward()
+
+    assert torch.isfinite(actor_out.loss)
+    assert has_grad(actor)
+
+    if is_hyperbolic:
+        assert not has_grad(crl.phi_hyp)
+
 

@@ -98,6 +98,9 @@ def main(
     use_sigmoid = True,
     sigmoid_bias = 0.,
     use_euclidean = False,
+    use_hyperbolic = False,
+    hyperbolic_curvature = 0.5,
+    hyperbolic_depth = 0,
     temporal_distance_regularization = False,
     temporal_time_weight = 1.,
     temporal_sep_weight = 1.,
@@ -129,7 +132,8 @@ def main(
     np.random.seed(seed)
 
     assert use_sigmoid or not temporal_distance_regularization, 'temporal distance regularization requires the sigmoid critic'
-    assert not (factorized_critic and use_euclidean), 'factorized trilinear critic requires dot-product similarity (use_euclidean=False)'
+    assert not (use_euclidean and use_hyperbolic), 'choose either use_euclidean or use_hyperbolic, not both'
+    assert not (factorized_critic and (use_euclidean or use_hyperbolic)), 'factorized trilinear critic requires dot-product similarity (use_euclidean=False, use_hyperbolic=False)'
 
     # recordings folder
 
@@ -265,27 +269,38 @@ def main(
 
     # contrastive learning module
 
+    hyp_kw = dict(
+        use_hyperbolic = use_hyperbolic,
+        hyperbolic_curvature = hyperbolic_curvature,
+        hyperbolic_dim = dim_contrastive_embed if (use_hyperbolic and hyperbolic_depth > 0) else None,
+        hyperbolic_depth = hyperbolic_depth
+    )
+
     if temporal_distance_regularization:
         contrastive_learn = SigmoidContrastiveLearning(
             bias = sigmoid_bias,
-            l2norm_embed = not use_euclidean,
+            l2norm_embed = not (use_euclidean or use_hyperbolic),
             learned_scale = False,
             use_euclidean = use_euclidean,
             time_weight = temporal_time_weight,
-            sep_weight = temporal_sep_weight
+            sep_weight = temporal_sep_weight,
+            **hyp_kw
         )
     elif use_sigmoid:
         contrastive_learn = SigmoidContrastiveLearning(
             bias = sigmoid_bias,
             l2norm_embed = False,
             learned_scale = False,
-            use_euclidean = use_euclidean
+            use_euclidean = use_euclidean,
+            **hyp_kw
         )
     else:
         contrastive_learn = ContrastiveLearning(
             l2norm_embed = False,
             learned_temp = False,
-            use_euclidean = use_euclidean
+            use_euclidean = use_euclidean,
+            lse_reg_weight = 0.1 if use_hyperbolic else 0.,
+            **hyp_kw
         )
 
     # trainers

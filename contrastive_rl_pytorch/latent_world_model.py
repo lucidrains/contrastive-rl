@@ -14,6 +14,11 @@ from einops import einsum, rearrange, reduce, repeat
 from ema_pytorch import EMA
 from torch_einops_utils import masked_mean
 
+from contrastive_rl_pytorch.contrastive_rl import (
+    HyperboloidHead,
+    hyperboloid_geodesic_dist,
+    hyperboloid_minkowski_inner
+)
 from contrastive_rl_pytorch.survival import (
     squeeze_last_if_singleton,
     survival_bce_loss,
@@ -97,16 +102,37 @@ def fast_pairwise_euclidean(u: Tensor, v: Tensor, eps: float = 1e-8) -> Tensor:
     dot = einsum(u, v, '... i d, ... j d -> ... i j')
     return ((u_sq + v_sq - 2. * dot).clamp(min = 0.) + eps).sqrt()
 
+DISTANCE_TYPES = ('euclidean', 'cosine', 'dot', 'hyperbolic', 'hyperbolic_minkowski')
+
 def pair_goal_distance(
     u: Tensor,
     v: Tensor,
     *,
-    distance_type: str = 'euclidean',
-    cosine_scale: float = 10.,
-    eps: float = 1e-8
+    distance_type = 'euclidean',
+    cosine_scale = 10.,
+    hyperbolic_curvature = 0.5,
+    hyperbolic_temperature = 1.,
+    all_pairs = False,
+    eps = 1e-8
 ) -> Tensor:
+    assert distance_type in DISTANCE_TYPES, f'unknown distance_type {distance_type!r}'
+
+    eq = '... i d, ... j d -> ... i j' if all_pairs else '... d, ... d -> ...'
+
     if distance_type == 'cosine':
-        return -einsum(l2norm(u), l2norm(v), '... d, ... d -> ...') * cosine_scale
+        return -einsum(l2norm(u), l2norm(v), eq) * cosine_scale
+
+    if distance_type == 'dot':
+        return -einsum(u, v, eq) / math.sqrt(max(u.shape[-1], 1))
+
+    if distance_type == 'hyperbolic':
+        return hyperboloid_geodesic_dist(u, v, curvature = hyperbolic_curvature, all_pairs = all_pairs) / hyperbolic_temperature
+
+    if distance_type == 'hyperbolic_minkowski':
+        return -hyperboloid_minkowski_inner(u, v, all_pairs = all_pairs) / hyperbolic_temperature
+
+    if all_pairs:
+        return fast_pairwise_euclidean(u, v, eps = eps)
 
     return (reduce((u - v).square(), '... d -> ...', 'sum') + eps).sqrt()
 
@@ -114,9 +140,11 @@ def parallel_contrastive_loss(
     u: Tensor,                          # (b d) or (k b d)
     v: Tensor,                          # (b d) or (k b d) - shared across k by memoryless geometric property
     *,
-    distance_type: str = 'euclidean',
-    lse_reg_weight: float = 0.1,
-    cosine_scale: float = 10.,
+    distance_type = 'euclidean',
+    lse_reg_weight = 0.1,
+    cosine_scale = 10.,
+    hyperbolic_curvature = 0.5,
+    hyperbolic_temperature = 1.,
     valid_mask: Tensor | None = None,   # (b,) or (k b)
     survival_mass: Tensor | None = None # (b,) or (k b) - mass-weighted InfoNCE (Li et al. 2026)
 ) -> Tensor:
@@ -134,16 +162,21 @@ def parallel_contrastive_loss(
 
     k, batch, _ = u.shape
 
-    if distance_type == 'cosine':
-        sim = einsum(l2norm(u), l2norm(v), '... i d, ... j d -> ... i j') * cosine_scale
-    else:
-        sim = -fast_pairwise_euclidean(u, v)
+    sim = -pair_goal_distance(
+        u,
+        v,
+        distance_type = distance_type,
+        cosine_scale = cosine_scale,
+        hyperbolic_curvature = hyperbolic_curvature,
+        hyperbolic_temperature = hyperbolic_temperature,
+        all_pairs = True
+    )
 
     labels = repeat(arange(batch, device = u.device), 'i -> (k i)', k = k)
     ce = F.cross_entropy(rearrange(sim, 'k i j -> (k i) j'), labels, reduction = 'none')
     loss_kb = rearrange(ce, '(k i) -> k i', k = k)
 
-    if distance_type == 'cosine':
+    if distance_type in ('cosine', 'hyperbolic', 'hyperbolic_minkowski'):
         ce_t = F.cross_entropy(rearrange(sim, 'k i j -> (k j) i'), labels, reduction = 'none')
         loss_kb = 0.5 * (loss_kb + rearrange(ce_t, '(k i) -> k i', k = k))
 
@@ -456,39 +489,43 @@ class LatentRolloutContrastiveRL(Module):
         dim_state: int,
         dim_action: int,
         *,
-        model_based: bool = True,
-        horizon: int = 8,
+        model_based = True,
+        horizon = 8,
         dim_goal: int | None = None,
-        dim_hidden: int = 256,
-        dim_embed: int = 64,
-        depth: int = 3,
-        residual: bool = True,
-        recirc_op: str = 'film',
-        post_step_norm: bool = True,
-        distance_type: str = 'euclidean',
-        lse_reg_weight: float = 0.1,
-        cosine_scale: float = 10.,
-        ema_decay: float = 0.99,
-        wm_loss_weight: float = 30.,
-        wm_loss_decay: float = 0.8,
-        wm_state_noise: float = 0.005,
-        rollout_crl_weight: float = 1.,
-        detach_wm_start: bool = True,
-        actor_entropy_weight: float = 0.05,
-        bptt_grad_decay: float = 1.,
-        imag_latent_noise: float = 0.,
-        median_grad_clip: bool = False,
-        median_grad_clip_mult: float = 10.,
-        predict_survival: bool = False,
-        survival_loss_weight: float = 1.,
-        survival_penalty_weight: float = 1.,
-        survival_eps: float = 1e-6,
-        survival_depth: int = 3,
-        detach_survival_hidden: bool = True
+        dim_hidden = 256,
+        dim_embed = 64,
+        depth = 3,
+        residual = True,
+        recirc_op = 'film',
+        post_step_norm = True,
+        distance_type = 'euclidean',
+        lse_reg_weight = 0.1,
+        cosine_scale = 10.,
+        hyperbolic_curvature = 0.5,
+        hyperbolic_depth = 0,
+        hyperbolic_temperature = 1.,
+        ema_decay = 0.99,
+        wm_loss_weight = 30.,
+        wm_loss_decay = 0.8,
+        wm_state_noise = 0.005,
+        rollout_crl_weight = 1.,
+        detach_wm_start = True,
+        actor_entropy_weight = 0.05,
+        bptt_grad_decay = 1.,
+        imag_latent_noise = 0.,
+        median_grad_clip = False,
+        median_grad_clip_mult = 10.,
+        predict_survival = False,
+        survival_loss_weight = 1.,
+        survival_penalty_weight = 1.,
+        survival_eps = 1e-6,
+        survival_depth = 3,
+        detach_survival_hidden = True
     ):
         super().__init__()
         assert horizon >= 1
-        assert distance_type in ('euclidean', 'cosine')
+        assert distance_type in DISTANCE_TYPES, f'unknown distance_type {distance_type!r}'
+        assert hyperbolic_curvature > 0. and hyperbolic_depth >= 0 and hyperbolic_temperature > 0.
         assert 0. <= bptt_grad_decay <= 1.
         assert survival_loss_weight >= 0. and survival_penalty_weight >= 0.
         assert survival_eps > 0. and survival_depth >= 1
@@ -505,6 +542,10 @@ class LatentRolloutContrastiveRL(Module):
         self.distance_type = distance_type
         self.lse_reg_weight = lse_reg_weight
         self.cosine_scale = cosine_scale
+        self.hyperbolic_curvature = hyperbolic_curvature
+        self.hyperbolic_depth = hyperbolic_depth
+        self.hyperbolic_temperature = hyperbolic_temperature
+        self.use_hyperbolic = distance_type in ('hyperbolic', 'hyperbolic_minkowski')
         self.wm_loss_weight = wm_loss_weight
         self.wm_loss_decay = wm_loss_decay
         self.wm_state_noise = wm_state_noise
@@ -540,6 +581,11 @@ class LatentRolloutContrastiveRL(Module):
             )
         else:
             self.state_action_encoder = NormedResidualMLP(dim_state + dim_action, dim_hidden, dim_embed, depth = depth)
+
+        self.phi_hyp = self.psi_hyp = None
+        if self.use_hyperbolic:
+            self.phi_hyp = HyperboloidHead(dim_embed, curvature = self.hyperbolic_curvature, depth = hyperbolic_depth)
+            self.psi_hyp = HyperboloidHead(dim_embed, curvature = self.hyperbolic_curvature, depth = hyperbolic_depth)
 
         self.survival_head = None
         if predict_survival:
@@ -577,6 +623,9 @@ class LatentRolloutContrastiveRL(Module):
                 self.goal_encoder
             ]
 
+        if exists(self.phi_hyp):
+            mods = mods + [self.phi_hyp, self.psi_hyp]
+
         return mods + self.survival_modules()
 
     def dynamics_modules(self) -> list[Module]:
@@ -597,13 +646,46 @@ class LatentRolloutContrastiveRL(Module):
     def encode_goal(self, goal: Tensor) -> Tensor:
         return self.goal_encoder(goal)
 
-    def goal_distance(self, hidden: Tensor, goal_embed: Tensor) -> Tensor:
+    def _map_critic_embeds(self, u: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
+        if not exists(self.phi_hyp):
+            return u, v
+
+        return self.phi_hyp(u), self.psi_hyp(v)
+
+    def _pair_distance(self, u: Tensor, v: Tensor) -> Tensor:
+        u, v = self._map_critic_embeds(u, v)
         return pair_goal_distance(
-            self.phi_head(hidden),
-            goal_embed,
+            u,
+            v,
             distance_type = self.distance_type,
-            cosine_scale = self.cosine_scale
+            cosine_scale = self.cosine_scale,
+            hyperbolic_curvature = self.hyperbolic_curvature,
+            hyperbolic_temperature = self.hyperbolic_temperature
         )
+
+    def _contrastive_loss(
+        self,
+        u: Tensor,
+        v: Tensor,
+        *,
+        valid_mask: Tensor | None = None,
+        survival_mass: Tensor | None = None
+    ) -> Tensor:
+        u, v = self._map_critic_embeds(u, v)
+        return parallel_contrastive_loss(
+            u,
+            v,
+            distance_type = self.distance_type,
+            lse_reg_weight = self.lse_reg_weight,
+            cosine_scale = self.cosine_scale,
+            hyperbolic_curvature = self.hyperbolic_curvature,
+            hyperbolic_temperature = self.hyperbolic_temperature,
+            valid_mask = valid_mask,
+            survival_mass = survival_mass
+        )
+
+    def goal_distance(self, hidden: Tensor, goal_embed: Tensor) -> Tensor:
+        return self._pair_distance(self.phi_head(hidden), goal_embed)
 
     def predict_survival_logits(self, state_or_hidden: Tensor, action: Tensor | None = None) -> Tensor:
         assert exists(self.survival_head), 'survival prediction requires predict_survival = True'
@@ -682,22 +764,15 @@ class LatentRolloutContrastiveRL(Module):
         seq_survival_target: Tensor | None = None, # (b k) - rollout Z-encoder target in [0, 1]
         seq_survival_weight: Tensor | None = None  # (b k) - rollout censoring/validity weight
     ) -> ReprLosses:
-        cl_kw = dict(
-            distance_type = self.distance_type,
-            lse_reg_weight = self.lse_reg_weight,
-            cosine_scale = self.cosine_scale
-        )
 
         # regular 1-step model-free CRL
 
         if not self.model_based:
             assert exists(past_action), 'past_action is required when model_based = False'
-            u = self.state_action_encoder(cat((past_state, past_action), dim = -1))
-            crl_loss = parallel_contrastive_loss(
-                u,
+            crl_loss = self._contrastive_loss(
+                self.state_action_encoder(cat((past_state, past_action), dim = -1)),
                 self.encode_goal(future_goal),
-                survival_mass = survival_mass,
-                **cl_kw
+                survival_mass = survival_mass
             )
 
             zero = crl_loss.new_zeros(())
@@ -716,11 +791,10 @@ class LatentRolloutContrastiveRL(Module):
         # 1. step-0 real-state contrastive loss
 
         h_past = self.encode_state(past_state)
-        crl_loss = parallel_contrastive_loss(
+        crl_loss = self._contrastive_loss(
             self.phi_head(h_past),
             self.encode_goal(future_goal),
-            survival_mass = survival_mass,
-            **cl_kw
+            survival_mass = survival_mass
         )
 
         # 2. multi-step latent dynamics rollout loss against stop-grad EMA targets
@@ -753,7 +827,7 @@ class LatentRolloutContrastiveRL(Module):
             mask_kb = rearrange(valid_crl, 'b k -> k b') if exists(valid_crl) else None
             mass_kb = rearrange(seq_survival_mass, 'b k -> k b') if exists(seq_survival_mass) else None
 
-            per_k_crl = parallel_contrastive_loss(u_roll, v_fut, valid_mask = mask_kb, survival_mass = mass_kb, **cl_kw)
+            per_k_crl = self._contrastive_loss(u_roll, v_fut, valid_mask = mask_kb, survival_mass = mass_kb)
             roll_crl_loss = (per_k_crl * wm_weights).sum()
 
         # 4. survival prediction head trained on real and rolled-out latents
@@ -792,17 +866,12 @@ class LatentRolloutContrastiveRL(Module):
         # regular 1-step model-free actor update
 
         if not self.model_based:
-            with frozen([self.state_action_encoder, self.goal_encoder, self.survival_head], eval_mode = True):
+            with frozen([self.state_action_encoder, self.goal_encoder, self.phi_hyp, self.psi_hyp, self.survival_head], eval_mode = True):
                 action, ent = actor(cat((state, goal), dim = -1), deterministic = False)
                 with torch.no_grad():
                     z_g = self.encode_goal(goal)
 
-                dist = pair_goal_distance(
-                    self.state_action_encoder(cat((state, action), dim = -1)),
-                    z_g,
-                    distance_type = self.distance_type,
-                    cosine_scale = self.cosine_scale
-                )
+                dist = self._pair_distance(self.state_action_encoder(cat((state, action), dim = -1)), z_g)
                 obj_dist, surv_prob, surv_pen = self._apply_survival_penalty(dist, state, action)
 
                 ent_mean = ent.mean()
@@ -817,7 +886,7 @@ class LatentRolloutContrastiveRL(Module):
         assert horizon >= 1
         batch = state.shape[0]
 
-        with frozen([self.encoder, self.phi_head, self.goal_encoder, self.survival_head], eval_mode = True):
+        with frozen([self.encoder, self.phi_head, self.goal_encoder, self.phi_hyp, self.psi_hyp, self.survival_head], eval_mode = True):
             with torch.no_grad():
                 h = self.encode_state(state)
                 z_g = self.encode_goal(goal)

@@ -413,3 +413,15 @@ wait until 3-5k steps at least
     note      = {under review}
 }
 ```
+
+```bibtex
+@misc{klein2026outperforming1000euclideanlayers,
+    title   = {Outperforming 1000 Euclidean Layers With Hyperbolic Goal-Conditioned RL},
+    author  = {Timo Klein and Thomas Lang and Andrii Shkabrii and Lukas Miklautz and Claudia Plant and Yllka Velaj and Sebastian Tschiatschek},
+    year    = {2026},
+    eprint  = {2610.20009},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2610.20009}
+}
+```

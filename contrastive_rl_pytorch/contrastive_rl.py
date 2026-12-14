@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 from functools import partial
 from typing import Callable, NamedTuple
@@ -12,7 +13,7 @@ import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.utils.data import TensorDataset, DataLoader
 
-from einops import einsum, rearrange, repeat
+from einops import einsum, rearrange, reduce, repeat
 from torch_einops_utils import lens_to_mask, masked_mean, safe_cat, z_score
 from torch_einops_utils.device import fallback_from
 
@@ -113,26 +114,179 @@ def resolve_episode_failed(survived = None, failed = None, terminated = None, su
     term = torch.as_tensor(terminated, dtype = torch.bool)
     return term & ~torch.as_tensor(success, dtype = torch.bool) if exists(success) else term
 
-# distance helper
+def freeze_copy(module: Module, device):
+    copied = deepcopy(module).to(device)
+    copied.requires_grad_(False)
+    return copied.eval()
 
-# temporal distances: euclidean for unnormalized critics, chord or squared chord on the sphere
+# distance helpers
 
-TEMPORAL_DISTANCE_TYPES = ('euclidean', 'chord', 'squared_chord')
+# temporal distances: euclidean for unnormalized critics, chord or squared chord on the sphere,
+# or geodesic distance on the hyperboloid (Klein et al. 2026, arXiv:2610.20009)
+
+TEMPORAL_DISTANCE_TYPES = ('euclidean', 'chord', 'squared_chord', 'hyperbolic')
+HYPERBOLIC_ENERGY_TYPES = ('geodesic', 'minkowski')
 
 @fallback_from('mps')
-def pairwise_euclidean_distance(embeds1, embeds2):
-    return torch.cdist(embeds1, embeds2)
+def pairwise_euclidean_distance(embeds1, embeds2, exact = False):
+    compute_mode = 'donot_use_mm_for_euclid_dist' if exact else 'use_mm_for_euclid_dist_if_necessary'
+    return torch.cdist(embeds1, embeds2, p = 2., compute_mode = compute_mode)
+
+# hyperboloid (Lorentz) model - Klein et al. (2026) arXiv:2610.20009, Yang et al. (2024) HTC
+
+def safe_norm(t: Tensor) -> Tensor:
+    sq = reduce(t.square(), '... d -> ...', 'sum')
+    is_pos = sq > 0.
+    return torch.where(is_pos, torch.where(is_pos, sq, 1.).sqrt(), 0.)
+
+def lift_to_hyperboloid(x_s: Tensor, curvature = 0.5) -> Tensor:
+    # prepend time coordinate to place spatial vector on the hyperboloid
+    x_0 = (reduce(x_s.square(), '... d -> ... 1', 'sum') + 1. / curvature).sqrt()
+    return cat((x_0, x_s), dim = -1)
+
+def hyperboloid_expmap_0(u: Tensor, curvature = 0.5, max_z = 35.) -> Tensor:
+    # exponential map at the origin (uses Taylor series near zero)
+    assert curvature > 0.
+
+    z_sq = curvature * reduce(u.square(), '... d -> ... 1', 'sum')
+    near_zero = z_sq < 0.0625
+
+    z = torch.where(near_zero, 1., z_sq).sqrt().clamp(max = max_z)
+    series = 1. + z_sq * (1. / 6. + z_sq * (1. / 120. + z_sq / 5040.))
+    sinhc = torch.where(near_zero, series, z.sinh() / z)
+
+    return lift_to_hyperboloid(sinhc * u, curvature)
+
+def hyperboloid_minkowski_inner(x: Tensor, y: Tensor, *, all_pairs = False) -> Tensor:
+    # Minkowski inner product
+    eq = '... i d, ... j d -> ... i j' if all_pairs else '... d, ... d -> ...'
+    return einsum(x[..., 1:], y[..., 1:], eq) - einsum(x[..., :1], y[..., :1], eq)
+
+def hyperboloid_geodesic_dist(
+    x: Tensor,
+    y: Tensor,
+    *,
+    curvature = 0.5,
+    all_pairs = False,
+    smoothened = True,
+    eps = 1e-15
+) -> Tensor:
+    # cancellation-free hyperbolic geodesic distance
+    assert curvature > 0.
+
+    sqrt_c = math.sqrt(curvature)
+
+    def polar(h: Tensor):
+        t, s = h[..., 0], h[..., 1:]
+        r = safe_norm(s)
+        r_pos = r.clamp(min = eps)
+        return t, r, (t + r).clamp(min = eps).sqrt(), r_pos.sqrt(), s / rearrange(r_pos, '... -> ... 1')
+
+    x0, rx, ux, rx_s, x_hat = polar(x)
+    y0, ry, uy, ry_s, y_hat = polar(y)
+
+    if all_pairs:
+        chord = pairwise_euclidean_distance(x_hat, y_hat, exact = True)
+        x0, rx, ux, rx_s = (rearrange(t, '... i -> ... i 1') for t in (x0, rx, ux, rx_s))
+        y0, ry, uy, ry_s = (rearrange(t, '... j -> ... 1 j') for t in (y0, ry, uy, ry_s))
+    else:
+        chord = safe_norm(x_hat - y_hat)
+
+    radial = 0.5 * (rx - ry) * (1. + (rx + ry) / (x0 + y0).clamp(min = eps)) / (ux * uy)
+    angular = 0.5 * sqrt_c * chord * rx_s * ry_s
+
+    if smoothened:
+        angular = torch.hypot(angular, torch.full_like(angular, 10. * torch.finfo(x.dtype).eps))
+
+    return (2. / sqrt_c) * torch.hypot(radial, angular).asinh()
+
+class HTCLinear(Module):
+    # Hyperbolic Transformation Component (Yang et al. 2024)
+
+    def __init__(self, dim_in: int, dim_out: int | None = None, *, curvature = 0.5, bias = True):
+        super().__init__()
+        assert curvature > 0.
+        dim_out = default(dim_out, dim_in)
+
+        self.curvature = curvature
+        self.linear = nn.Linear(dim_in + 1, dim_out, bias = bias)
+
+        bound = math.sqrt(3. / (dim_in + 1))
+        nn.init.uniform_(self.linear.weight, -bound, bound)
+        if bias:
+            nn.init.zeros_(self.linear.bias)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return lift_to_hyperboloid(self.linear(x), self.curvature)
+
+class HyperboloidHead(Module):
+    # Klein et al. (2026) critic head: expmap at origin followed by HTC layers
+
+    def __init__(self, dim: int, *, curvature = 0.5, depth = 1, dim_out: int | None = None):
+        super().__init__()
+        assert curvature > 0. and depth >= 0
+        dim_out = default(dim_out, dim)
+
+        self.curvature = curvature
+        self.layers = nn.ModuleList([
+            HTCLinear(dim if i == 0 else dim_out, dim_out, curvature = curvature)
+            for i in range(depth)
+        ])
+
+    def forward(self, u: Tensor) -> Tensor:
+        h = hyperboloid_expmap_0(u, curvature = self.curvature)
+
+        for i, layer in enumerate(self.layers):
+            if i > 0:
+                h = lift_to_hyperboloid(F.relu(h[..., 1:]), self.curvature)
+            h = layer(h)
+
+        return h
+
+# unified distance and similarity helpers
+
+def resolve_distance_type(
+    distance_type: str | None = None,
+    *,
+    use_euclidean = False,
+    use_hyperbolic = False,
+    l2norm_embed = False
+) -> str:
+    if exists(distance_type):
+        assert distance_type in TEMPORAL_DISTANCE_TYPES, f'unknown distance type {distance_type}'
+        return distance_type
+
+    if use_hyperbolic:
+        return 'hyperbolic'
+
+    if use_euclidean:
+        return 'chord' if l2norm_embed else 'euclidean'
+
+    return 'squared_chord'
 
 def calc_distance(
     embeds1,
     embeds2,
     *,
     use_euclidean = False,
+    use_hyperbolic = False,
+    hyperbolic_curvature = 0.5,
     distance_type: str | None = None,
     all_pairs = False
 ):
-    distance_type = default(distance_type, 'euclidean' if use_euclidean else 'squared_chord')
-    assert distance_type in TEMPORAL_DISTANCE_TYPES, f'unknown distance type {distance_type}'
+    distance_type = resolve_distance_type(
+        distance_type,
+        use_euclidean = use_euclidean,
+        use_hyperbolic = use_hyperbolic
+    )
+
+    if distance_type == 'hyperbolic':
+        return hyperboloid_geodesic_dist(
+            embeds1,
+            embeds2,
+            curvature = hyperbolic_curvature,
+            all_pairs = all_pairs
+        )
 
     if distance_type in ('chord', 'squared_chord'):
         embeds1, embeds2 = map(l2norm, (embeds1, embeds2))
@@ -143,29 +297,38 @@ def calc_distance(
 
         return (embeds1 - embeds2).norm(dim = -1)
 
-    if all_pairs:
-        cos = einsum(embeds1, embeds2, 'i d, j d -> i j')
-    else:
-        cos = einsum(embeds1, embeds2, '... d, ... d -> ...')
+    eq = '... i d, ... j d -> ... i j' if all_pairs else '... d, ... d -> ...'
+    cos = einsum(embeds1, embeds2, eq)
 
     return (2. - 2. * cos).clamp(min = 0.)
-
-# similarity helper
 
 def calc_similarity(
     embeds1,
     embeds2,
     *,
     use_euclidean = False,
+    use_hyperbolic = False,
+    hyperbolic_curvature = 0.5,
+    hyperbolic_energy = 'geodesic',
     all_pairs = False
 ):
-    if use_euclidean:
-        return -calc_distance(embeds1, embeds2, use_euclidean = True, all_pairs = all_pairs)
+    if use_hyperbolic:
+        assert hyperbolic_energy in HYPERBOLIC_ENERGY_TYPES, f'unknown hyperbolic energy {hyperbolic_energy}'
+        if hyperbolic_energy == 'minkowski':
+            return hyperboloid_minkowski_inner(embeds1, embeds2, all_pairs = all_pairs)
 
-    if all_pairs:
-        return einsum(embeds1, embeds2, 'i d, j d -> i j')
+    if use_hyperbolic or use_euclidean:
+        return -calc_distance(
+            embeds1,
+            embeds2,
+            use_euclidean = use_euclidean,
+            use_hyperbolic = use_hyperbolic,
+            hyperbolic_curvature = hyperbolic_curvature,
+            all_pairs = all_pairs
+        )
 
-    return einsum(embeds1, embeds2, '... d, ... d -> ...')
+    eq = '... i d, ... j d -> ... i j' if all_pairs else '... d, ... d -> ...'
+    return einsum(embeds1, embeds2, eq)
 
 # temporal distance regularization
 
@@ -217,38 +380,6 @@ def calc_temporal_distance_loss(
         loss = loss + sep_weight * masked_mean(hinge, mask)
 
     return loss
-
-def calc_embedding_temporal_loss(
-    embeds1,
-    embeds2,
-    *,
-    distance_type,
-    l2norm_embed,
-    delta_times,
-    raw_discount,
-    goal_states,
-    time_weight,
-    sep_weight,
-    goal_eps
-):
-    dist = calc_distance(embeds1, embeds2, distance_type = distance_type, all_pairs = True)
-
-    max_distance = dict(
-        euclidean = 2. if l2norm_embed else None,
-        chord = 2.,
-        squared_chord = 4.
-    )[distance_type]
-
-    return calc_temporal_distance_loss(
-        dist,
-        delta_times,
-        raw_discount,
-        goal_states = goal_states,
-        time_weight = time_weight,
-        sep_weight = sep_weight,
-        goal_eps = goal_eps,
-        max_distance = max_distance
-    )
 
 # sample random state
 
@@ -395,6 +526,11 @@ class BaseContrastiveLearning(Module):
         *,
         l2norm_embed = False,
         use_euclidean = False,
+        use_hyperbolic = False,
+        hyperbolic_curvature = 0.5,
+        hyperbolic_dim: int | None = None,
+        hyperbolic_depth = 0,
+        hyperbolic_energy = 'geodesic',
         rotation_dim: int | None = None,
         time_weight = 0.,
         sep_weight = 0.,
@@ -405,22 +541,41 @@ class BaseContrastiveLearning(Module):
 
         has_temporal = time_weight > 0. or sep_weight > 0.
         has_rotation = exists(rotation_dim)
-        temporal_distance_type = default(temporal_distance_type, 'euclidean' if use_euclidean else 'squared_chord')
+        temporal_distance_type = resolve_distance_type(
+            temporal_distance_type,
+            use_euclidean = use_euclidean,
+            use_hyperbolic = use_hyperbolic
+        )
 
         assert time_weight >= 0. and sep_weight >= 0., 'temporal weights must be non-negative'
         assert goal_eps >= 0., 'goal_eps must be non-negative'
-        assert temporal_distance_type in TEMPORAL_DISTANCE_TYPES
-        assert not (has_temporal and temporal_distance_type in TEMPORAL_DISTANCE_TYPES[1:] and not l2norm_embed), 'hyperspherical temporal distance requires l2norm_embed'
+        assert not (use_hyperbolic and use_euclidean), 'choose either use_hyperbolic or use_euclidean, not both'
+        assert not (use_hyperbolic and l2norm_embed), 'hyperbolic geometry cannot be combined with l2norm_embed'
+        assert hyperbolic_curvature > 0., f'hyperbolic_curvature must be positive, got {hyperbolic_curvature}'
+        assert hyperbolic_energy in HYPERBOLIC_ENERGY_TYPES, f'unknown hyperbolic_energy {hyperbolic_energy}'
+        assert hyperbolic_depth >= 0, f'hyperbolic_depth must be non-negative, got {hyperbolic_depth}'
+        assert not (has_temporal and temporal_distance_type in ('chord', 'squared_chord') and not l2norm_embed), 'hyperspherical temporal distance requires l2norm_embed'
+        assert not (has_temporal and temporal_distance_type == 'hyperbolic' and not use_hyperbolic), 'hyperbolic temporal distance requires use_hyperbolic'
         assert not has_rotation or rotation_dim >= 1
-        assert not (has_rotation and (use_euclidean or not l2norm_embed)), 'rotation requires l2norm and cosine similarity'
+        assert not (has_rotation and (use_euclidean or use_hyperbolic or not l2norm_embed)), 'rotation requires l2norm and cosine similarity'
 
         self.l2norm_embed = l2norm_embed
         self.use_euclidean = use_euclidean
+        self.use_hyperbolic = use_hyperbolic
+        self.hyperbolic_curvature = hyperbolic_curvature
+        self.hyperbolic_energy = hyperbolic_energy
         self.time_weight = time_weight
         self.sep_weight = sep_weight
         self.goal_eps = goal_eps
         self.temporal_distance_type = temporal_distance_type
         self.accepts_temporal_targets = has_temporal
+
+        self.phi_hyp = self.psi_hyp = None
+
+        if use_hyperbolic and hyperbolic_depth > 0:
+            assert exists(hyperbolic_dim), 'hyperbolic_dim is required when hyperbolic_depth > 0'
+            self.phi_hyp = HyperboloidHead(hyperbolic_dim, curvature = self.hyperbolic_curvature, depth = hyperbolic_depth)
+            self.psi_hyp = HyperboloidHead(hyperbolic_dim, curvature = self.hyperbolic_curvature, depth = hyperbolic_depth)
 
         self.has_rotation = has_rotation
         self.rotation_param = Parameter(torch.zeros(rotation_dim, rotation_dim)) if has_rotation else None
@@ -431,6 +586,13 @@ class BaseContrastiveLearning(Module):
         return cayley_rotation(self.rotation_param, self.eye)
 
     def prepare_embeddings(self, embeds1, embeds2):
+        if self.use_hyperbolic:
+            if exists(self.phi_hyp):
+                return self.phi_hyp(embeds1), self.psi_hyp(embeds2)
+
+            expmap = partial(hyperboloid_expmap_0, curvature = self.hyperbolic_curvature)
+            return expmap(embeds1), expmap(embeds2)
+
         if self.l2norm_embed:
             embeds1, embeds2 = map(l2norm, (embeds1, embeds2))
 
@@ -440,55 +602,79 @@ class BaseContrastiveLearning(Module):
 
         return embeds1, embeds2
 
+    def calc_distance(self, embeds1, embeds2, *, distance_type: str | None = None, all_pairs = False):
+        distance_type = resolve_distance_type(
+            distance_type,
+            use_euclidean = self.use_euclidean,
+            use_hyperbolic = self.use_hyperbolic,
+            l2norm_embed = self.l2norm_embed
+        )
+
+        return calc_distance(
+            embeds1,
+            embeds2,
+            distance_type = distance_type,
+            hyperbolic_curvature = self.hyperbolic_curvature,
+            all_pairs = all_pairs
+        )
+
+    def calc_similarity(self, embeds1, embeds2, *, all_pairs = True):
+        return calc_similarity(
+            embeds1,
+            embeds2,
+            use_euclidean = self.use_euclidean,
+            use_hyperbolic = self.use_hyperbolic,
+            hyperbolic_curvature = self.hyperbolic_curvature,
+            hyperbolic_energy = self.hyperbolic_energy,
+            all_pairs = all_pairs
+        )
+
     def calc_temporal_loss(self, embeds1, embeds2, delta_times, raw_discount, goal_states):
         if not self.accepts_temporal_targets:
             return embeds1.new_zeros(())
 
         assert exists(delta_times) and exists(raw_discount)
 
-        return calc_embedding_temporal_loss(
-            embeds1,
-            embeds2,
-            distance_type = self.temporal_distance_type,
-            l2norm_embed = self.l2norm_embed,
-            delta_times = delta_times,
-            raw_discount = raw_discount,
+        dist = self.calc_distance(embeds1, embeds2, distance_type = self.temporal_distance_type, all_pairs = True)
+        max_distance = dict(
+            euclidean = 2. if self.l2norm_embed else None,
+            chord = 2.,
+            squared_chord = 4.,
+            hyperbolic = None
+        )[self.temporal_distance_type]
+
+        return calc_temporal_distance_loss(
+            dist,
+            delta_times,
+            raw_discount,
             goal_states = goal_states,
             time_weight = self.time_weight,
             sep_weight = self.sep_weight,
-            goal_eps = self.goal_eps
+            goal_eps = self.goal_eps,
+            max_distance = max_distance
         )
 
 class ContrastiveLearning(BaseContrastiveLearning):
     def __init__(
         self,
-        l2norm_embed = True,
+        l2norm_embed: bool | None = None,
         learned_temp = False,
-        use_euclidean = False,
         symmetric = True,
         lse_reg_weight = 0.,
-        rotation_dim: int | None = None,
-        scale = 10.,
-        time_weight = 0.,
-        sep_weight = 0.,
-        goal_eps = 0.25,
-        temporal_distance_type: str | None = None
+        scale: float | None = None,
+        **kwargs
     ):
-        super().__init__(
-            l2norm_embed = l2norm_embed,
-            use_euclidean = use_euclidean,
-            rotation_dim = rotation_dim,
-            time_weight = time_weight,
-            sep_weight = sep_weight,
-            goal_eps = goal_eps,
-            temporal_distance_type = temporal_distance_type
-        )
+        use_hyperbolic = kwargs.get('use_hyperbolic', False)
+        l2norm_embed = default(l2norm_embed, not use_hyperbolic)
+        scale = default(scale, 1. if use_hyperbolic else 10.)
+
+        super().__init__(l2norm_embed = l2norm_embed, **kwargs)
 
         has_lse_reg = lse_reg_weight > 0.
 
         assert learned_temp or scale > 0.
         assert lse_reg_weight >= 0.
-        assert not (symmetric and has_lse_reg), 'lse_reg_weight requires symmetric = False'
+        assert not (symmetric and has_lse_reg and not self.use_hyperbolic), 'lse_reg_weight requires symmetric = False'
         assert not (l2norm_embed and has_lse_reg), 'lse_reg_weight cannot be enabled with l2norm_embed'
 
         self.symmetric = symmetric
@@ -513,12 +699,7 @@ class ContrastiveLearning(BaseContrastiveLearning):
     ):
         embeds1, embeds2 = self.prepare_embeddings(embeds1, embeds2)
 
-        sim = calc_similarity(
-            embeds1,
-            embeds2,
-            use_euclidean = self.use_euclidean,
-            all_pairs = not return_contrastive_score
-        ) * self.scale
+        sim = self.calc_similarity(embeds1, embeds2, all_pairs = not return_contrastive_score) * self.scale
 
         if return_contrastive_score:
             return sim
@@ -529,9 +710,10 @@ class ContrastiveLearning(BaseContrastiveLearning):
         mass = squeeze_last_if_singleton(survival_mass).to(sim.dtype) if exists(survival_mass) else None
 
         def ce(logits):
-            if exists(mass):
-                return (F.cross_entropy(logits, labels, reduction = 'none') * mass).mean()
-            return F.cross_entropy(logits, labels)
+            if not exists(mass):
+                return F.cross_entropy(logits, labels)
+
+            return (F.cross_entropy(logits, labels, reduction = 'none') * mass).mean()
 
         loss = ce(sim)
 
@@ -549,22 +731,9 @@ class SigmoidContrastiveLearning(BaseContrastiveLearning):
         bias = 0.,
         l2norm_embed = False,
         learned_scale = False,
-        use_euclidean = False,
-        rotation_dim: int | None = None,
-        time_weight = 0.,
-        sep_weight = 0.,
-        goal_eps = 0.25,
-        temporal_distance_type: str | None = None
+        **kwargs
     ):
-        super().__init__(
-            l2norm_embed = l2norm_embed,
-            use_euclidean = use_euclidean,
-            rotation_dim = rotation_dim,
-            time_weight = time_weight,
-            sep_weight = sep_weight,
-            goal_eps = goal_eps,
-            temporal_distance_type = temporal_distance_type
-        )
+        super().__init__(l2norm_embed = l2norm_embed, **kwargs)
 
         self.bias = bias
         self.learned_log_scale = Parameter(tensor(1.)) if learned_scale else None  # starts at ~2.7
@@ -585,12 +754,7 @@ class SigmoidContrastiveLearning(BaseContrastiveLearning):
     ):
         embeds1, embeds2 = self.prepare_embeddings(embeds1, embeds2)
 
-        sim = calc_similarity(
-            embeds1,
-            embeds2,
-            use_euclidean = self.use_euclidean,
-            all_pairs = not return_contrastive_score
-        ) * self.scale + self.bias
+        sim = self.calc_similarity(embeds1, embeds2, all_pairs = not return_contrastive_score) * self.scale + self.bias
 
         if return_contrastive_score:
             return sim
@@ -657,16 +821,8 @@ class ContrastiveWrapper(Module):
 
     def distance_pairs(self, past, future, distance_type: str | None = None):
         cl = self.contrastive_learn
-        past_embeds, future_embeds = self.encode(past), self.encode_future(future)
-
-        if cl.has_rotation and not cl.use_euclidean:
-            past_embeds, future_embeds = map(l2norm, (past_embeds, future_embeds))
-            future_embeds = einsum(cl.rotation, future_embeds, 'i j, ... j -> ... i')
-
-        default_distance_type = ('chord' if cl.l2norm_embed else 'euclidean') if cl.use_euclidean else 'squared_chord'
-        distance_type = default(distance_type, default_distance_type)
-
-        return calc_distance(past_embeds, future_embeds, distance_type = distance_type)
+        past_embeds, future_embeds = cl.prepare_embeddings(self.encode(past), self.encode_future(future))
+        return cl.calc_distance(past_embeds, future_embeds, distance_type = distance_type)
 
     def forward(
         self,
@@ -725,16 +881,13 @@ class ContrastiveWrapper(Module):
         cl_kwargs = dict(survival_mass = survival_mass) if exists(survival_mass) else dict()
 
         if has_temporal_targets:
-            loss = self.contrastive_learn(
-                encoded_past,
-                encoded_future,
+            cl_kwargs.update(
                 delta_times = delta_times,
                 raw_discount = raw_discount,
-                goal_states = future,
-                **cl_kwargs
+                goal_states = future
             )
-        else:
-            loss = self.contrastive_learn(encoded_past, encoded_future, **cl_kwargs)
+
+        loss = self.contrastive_learn(encoded_past, encoded_future, **cl_kwargs)
 
         return loss + decoder_loss + survival_loss
 
@@ -941,7 +1094,7 @@ class ActionContrastiveWrapper(ContrastiveWrapper):
         null = self.null_action.to(device or self.null_action.device)
 
         if exists(feat_dim) and null.numel() != feat_dim:
-            assert feat_dim % null.numel() == 0, 'action feature size must be a multiple of the null action size'
+            assert divisible_by(feat_dim, null.numel()), 'action feature size must be a multiple of the null action size'
             null = null.repeat(feat_dim // null.numel())
 
         return null.expand(batch, -1)
@@ -1447,22 +1600,12 @@ class ActorTrainer(Module):
             sample_fn = default(sample_fn, self.action_adapter.to_critic)
             entropy_fn = default(entropy_fn, self.action_adapter.entropy)
 
-        # setup models
+        # setup frozen copies of critic models
 
-        goal_encoder = deepcopy(self.goal_encoder).to(device)
-        encoder = deepcopy(self.encoder).to(device)
-
-        goal_encoder.requires_grad_(False)
-        encoder.requires_grad_(False)
-
-        goal_encoder.eval()
-        encoder.eval()
-
-        survival_encoder = None
-        if exists(self.survival_encoder) and self.survival_penalty_weight > 0.:
-            survival_encoder = deepcopy(self.survival_encoder).to(device)
-            survival_encoder.requires_grad_(False)
-            survival_encoder.eval()
+        goal_encoder = freeze_copy(self.goal_encoder, device)
+        encoder = freeze_copy(self.encoder, device)
+        contrastive_learn = freeze_copy(self.contrastive_learn, device) if isinstance(self.contrastive_learn, Module) else self.contrastive_learn
+        survival_encoder = freeze_copy(self.survival_encoder, device) if exists(self.survival_encoder) and self.survival_penalty_weight > 0. else None
 
         if exists(target_goals):
             if not is_tensor(target_goals):
@@ -1499,7 +1642,7 @@ class ActorTrainer(Module):
 
         def score_actions(state_in, action_in, goal_embed, discount_in = None):
             critic_in = safe_cat((state_in, action_in, discount_in), dim = -1)
-            scores = self.contrastive_learn(encoder(critic_in), goal_embed, return_contrastive_score = True)
+            scores = contrastive_learn(encoder(critic_in), goal_embed, return_contrastive_score = True)
 
             if exists(survival_encoder):
                 surv_prob = squeeze_last_if_singleton(survival_encoder(critic_in)).sigmoid()
