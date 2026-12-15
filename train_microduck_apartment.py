@@ -862,7 +862,8 @@ class MicroDuckApartmentEnv:
                 mid = int(self.model.body_mocapid[bid]) if bid > 0 else -1
                 if exists(item):
                     pos, quat, (sz, rb, bb) = [item.cx, item.cy, item.cz], yaw_quat(item.yaw), geom_bounds(item)
-                    self.model.geom_rgba[gid] = item.rgba
+                    # Keep group-4 collision envelopes opaque (alpha=1) so mj_multiRay hits them; group 4 is hidden in all renderers.
+                    self.model.geom_rgba[gid] = (*item.rgba[:3], 1.) if int(self.model.geom_group[gid]) == 4 else item.rgba
                 else:
                     pos, quat, sz, rb, bb = [0., 0., -5.], [1., 0., 0., 0.], (0.005, 0.005, 0.005), 0.01, (0.005, 0.005, 0.005)
                 if mid >= 0:
