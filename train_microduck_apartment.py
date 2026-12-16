@@ -44,6 +44,7 @@ import time
 import warnings
 import xml.etree.ElementTree as ET
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -71,7 +72,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from einops import einsum, rearrange, reduce, repeat
 from ema_pytorch import EMA
 from memmap_replay_buffer import ReplayBuffer
-from torch_einops_utils import cast_tensor, frozen, safe_cat, temp_eval, tree_map_tensor_to_device, z_score
+from torch_einops_utils import cast_tensor, frozen, lens_to_mask, masked_mean, safe_cat, shift_right, temp_eval, tree_map_tensor_to_device, z_score
 from torch_einops_utils.shape import default, divisible_by, exists
 from tqdm import tqdm
 from x_mlps_pytorch import MLP, VisionSimba
@@ -86,7 +87,7 @@ from contrastive_rl_pytorch import (
     survival_distance_penalty,
 )
 from contrastive_rl_pytorch.contrastive_rl import sample_action_candidates
-from contrastive_rl_pytorch.latent_world_model import NormedResidualMLP, calc_step_weights
+from contrastive_rl_pytorch.latent_world_model import NormedResidualMLP, calc_step_weights, decay_grad
 
 # constants
 
@@ -114,13 +115,18 @@ VISION_VIEWS, VISION_C, VISION_H, VISION_W = 2, 3, 24, 24
 VISION_SHAPE = (VISION_VIEWS, VISION_C, VISION_H, VISION_W)
 STEREO_BASELINE, CAM_FWD_OFFSET, CAM_HEIGHT, CAM_FOVY, CAM_ELEV_DEG = 0.07, 0.05, 0.21, 100., -25.
 
+LOC_GRID_NX, LOC_GRID_NY = 10, 6
+LOC_GRID_CELLS = LOC_GRID_NX * LOC_GRID_NY
+DIM_LOC_CONF, DIM_LOC_FEAT = 4, 64
+WALKER_VX_RATIO, WALKER_W_RATIO = 0.423, 0.592
+
 GRID_RES, GRID_NX, GRID_NY = 0.04, 105, 65
 RAY_ANGLES = np.linspace(0., 2. * math.pi, N_RAYS, endpoint = False, dtype = np.float64)
 RAY_COS, RAY_SIN = np.cos(RAY_ANGLES), np.sin(RAY_ANGLES)
 RAY_GROUPS = np.array([1, 0, 0, 0, 1, 0], np.uint8)
 
 POOL_SPECS = (
-    ('walls',           28,  'wall', 'box',      '0.05 0.05 0.05',  'mocap',  {}),
+    ('walls',           64,  'wall', 'box',      '0.05 0.05 0.05',  'mocap',  {}),
     ('floor_patches',   16,  'fp',   'box',      '0.05 0.05 0.002', 'static', {}),
     ('vis_boxes',       112, 'vb',   'box',      '0.05 0.05 0.05',  'static', {}),
     ('vis_cyls',        36,  'vc',   'cylinder', '0.05 0.05',       'static', {}),
@@ -186,6 +192,13 @@ def resolve_event(state: Tensor, event: Tensor) -> Tensor:
         return event
     scale = state.new_tensor(POS_SCALE)
     return world_goal_to_event(safe_cat((state[..., :2] * scale, state[..., 2:4]), dim = -1), event * scale)
+
+def pose_from_obs(obs: Tensor) -> Tensor:
+    return safe_cat((obs[..., :2] * obs.new_tensor(POS_SCALE), obs[..., 2:4]), dim = -1)
+
+def safe_corr(a: np.ndarray, b: np.ndarray) -> float:
+    a, b = a.ravel(), b.ravel()
+    return float(np.corrcoef(a, b)[0, 1]) if (a.std() > 0. and b.std() > 0.) else 0.
 
 def bind_gl_ctx(renderer):
     if exists(gl_ctx := getattr(renderer, '_gl_context', None)):
@@ -506,10 +519,74 @@ def load_layout_json(
     adj = {k: tuple(v) for k, v in spec['adj'].items()} if 'adj' in spec else None
     return Layout(rooms = rooms, pools = pools, adj = adj, doors = doors, blocked_doors = blocked_doors, door_mask = door_mask)
 
-def resolve_layout(layout_seed: int, layout_path: str | None = None, clutter_seed: int | None = None, **kw) -> Layout:
+def resolve_layout(layout_seed: int, layout_path: str | None = None, clutter_seed: int | None = None, *, aliased_maze: bool = False, **kw) -> Layout:
     if exists(layout_path):
         return load_layout_json(Path(layout_path), clutter_seed = clutter_seed, **kw)
+    if aliased_maze:
+        return _AliasedGridMaze().build(**kw)
     return _ProceduralApartment(layout_seed).build(CLUTTER_RANGE, clutter_seed, **kw)
+
+# perceptually aliased 5x3 identical-room grid maze (negative control for memoryless localization)
+
+MAZE_COLS, MAZE_ROWS = 5, 3
+MAZE_CELL, MAZE_DOOR_W, MAZE_WALL_HEIGHT = 0.80, 0.48, 0.72
+MAZE_EDGES = (
+    ((0, 0), (0, 1)), ((0, 0), (1, 0)), ((0, 1), (0, 2)), ((0, 1), (1, 1)),
+    ((0, 2), (1, 2)), ((1, 0), (2, 0)), ((1, 2), (2, 2)), ((2, 0), (2, 1)),
+    ((2, 1), (2, 2)), ((2, 1), (3, 1)), ((3, 0), (3, 1)), ((3, 0), (4, 0)),
+    ((3, 1), (3, 2)), ((3, 1), (4, 1)), ((3, 2), (4, 2)), ((4, 1), (4, 2)),
+)
+
+class _AliasedGridMaze:
+    """
+    15 identical 0.80m x 0.80m rooms on a 5x3 grid inside [-2.0, 2.0] x [-1.2, 1.2].
+    Per-cell uniform walls (0.72m tall) and floors with identical centered doorways eliminate single-frame
+    appearance leaks, while asymmetric connectivity lets recurrent memory uniquely lock on across 2-3 rooms.
+    """
+    def build(self, **_kw) -> Layout:
+        ht, hh = 0.5 * WALL_THICK, 0.5 * MAZE_WALL_HEIGHT
+        x0_all, y0_all = -0.5 * MAZE_COLS * MAZE_CELL, -0.5 * MAZE_ROWS * MAZE_CELL
+        x1_all, y1_all = -x0_all, -y0_all
+        wall_c, floor_c = (0.78, 0.74, 0.68, 1.), (0.52, 0.50, 0.47, 1.)
+        open_edges = {tuple(sorted(e)) for e in MAZE_EDGES}
+        pools: dict[str, list[Geom]] = {k: [] for k in POOL_CAP}
+
+        wx = lambda y, a, b, kind = 'wall': Geom('box', 0.5 * (a + b), y, hh, (0.5 * (b - a), ht, hh), 0., wall_c, kind)
+        wy = lambda x, a, b, kind = 'wall': Geom('box', x, 0.5 * (a + b), hh, (ht, 0.5 * (b - a), hh), 0., wall_c, kind)
+        walls, floors, rooms, doors = [], [], {}, []
+        adj_l = {f'r{c}{r}': [] for r in range(MAZE_ROWS) for c in range(MAZE_COLS)}
+
+        def add_boundary(axis: str, coord: float, lo: float, hi: float, a: str, b: str, is_open: bool):
+            mk = wx if axis == 'x' else wy
+            if not is_open:
+                walls.append(mk(coord, lo - ht, hi + ht))
+                return
+            mid = 0.5 * (lo + hi)
+            d0, d1 = mid - 0.5 * MAZE_DOOR_W, mid + 0.5 * MAZE_DOOR_W
+            walls.extend((mk(coord, lo - ht, d0), mk(coord, d1, hi + ht)))
+            px, py = (mid, coord) if axis == 'x' else (coord, mid)
+            doors.append(Doorway(axis, px, py, MAZE_DOOR_W, (a, b), False))
+            adj_l[a].append(b)
+            adj_l[b].append(a)
+
+        # Per-cell outer wall segments & floor slabs match interior geometry identically (zero vertex-shading leak)
+        for c in range(MAZE_COLS):
+            rx0, rx1 = x0_all + c * MAZE_CELL, x0_all + (c + 1) * MAZE_CELL
+            walls.extend((wx(y0_all, rx0 - ht, rx1 + ht, 'outer_wall'), wx(y1_all, rx0 - ht, rx1 + ht, 'outer_wall')))
+        for r in range(MAZE_ROWS):
+            ry0, ry1 = y0_all + r * MAZE_CELL, y0_all + (r + 1) * MAZE_CELL
+            walls.extend((wy(x0_all, ry0 - ht, ry1 + ht, 'outer_wall'), wy(x1_all, ry0 - ht, ry1 + ht, 'outer_wall')))
+            for c in range(MAZE_COLS):
+                rx0, rx1 = x0_all + c * MAZE_CELL, x0_all + (c + 1) * MAZE_CELL
+                rooms[f'r{c}{r}'] = (rx0 + ht, rx1 - ht, ry0 + ht, ry1 - ht)
+                floors.append(Geom('box', 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1), 0.0015, (0.5 * MAZE_CELL + ht, 0.5 * MAZE_CELL + ht, 0.0015), 0., floor_c))
+                if c + 1 < MAZE_COLS:
+                    add_boundary('y', rx1, ry0, ry1, f'r{c}{r}', f'r{c + 1}{r}', ((c, r), (c + 1, r)) in open_edges)
+                if r + 1 < MAZE_ROWS:
+                    add_boundary('x', ry1, rx0, rx1, f'r{c}{r}', f'r{c}{r + 1}', ((c, r), (c, r + 1)) in open_edges)
+
+        pools['walls'], pools['floor_patches'] = walls, floors
+        return Layout(rooms = rooms, pools = pools, adj = {k: tuple(v) for k, v in adj_l.items()}, doors = tuple(doors))
 
 # procedural 6-room apartment generator (exact layout & RNG parity with survival-rl)
 
@@ -844,6 +921,7 @@ SCENE_XML = """
     <geom name="floor" type="plane" pos="0 0 0" size="0 0 0.05" material="fl_mat" contype="1" conaffinity="1"/>
     <geom name="park_floor" type="plane" pos="0 0 -5" size="0 0 0.05" contype="1" conaffinity="1" group="4"/>
     <geom name="goal_marker" type="cylinder" pos="0 0 -5" size="0.124 0.006" rgba="1 0.78 0.1 0.94" contype="0" conaffinity="0" group="1"/>
+    <geom name="loc_marker" type="cylinder" pos="0 0 -5" size="0.095 0.005" rgba="0.12 0.88 0.96 0.85" contype="0" conaffinity="0" group="1"/>
   </worldbody>
 </scene>
 """
@@ -917,6 +995,7 @@ def build_apartment_model() -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarra
         stereo_rig_mid = int(model.body_mocapid[stereo_bid]),
         stereo_cams = (id_of(mujoco.mjtObj.mjOBJ_CAMERA, 'stereo_left'), id_of(mujoco.mjtObj.mjOBJ_CAMERA, 'stereo_right')),
         goal_marker = id_of(mujoco.mjtObj.mjOBJ_GEOM, 'goal_marker'),
+        loc_marker = id_of(mujoco.mjtObj.mjOBJ_GEOM, 'loc_marker'),
         obs_gids = obs_gids,
         duck_bodies = {b for b in range(1, model.nbody) if b not in non_duck},
     )
@@ -925,10 +1004,10 @@ def build_apartment_model() -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarra
 class MicroDuckApartmentEnv:
     def __init__(
         self, walker: LearnedCommandWalker, layout_seed: int = 10_000, layout_path: str | None = None, horizon: int = 110, seed: int = 0,
-        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True,
+        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False,
     ):
         self.walker, self.layout_seed, self.layout_path, self.horizon = walker, layout_seed, layout_path, horizon
-        self.block_doorways, self.door_block_prob, self.render_stereo = block_doorways, door_block_prob, render_stereo
+        self.block_doorways, self.door_block_prob, self.render_stereo, self.aliased_maze = block_doorways, door_block_prob, render_stereo, aliased_maze
         self.rng = np.random.default_rng(seed)
 
         self.model, self.pool_ids, self.home_qpos, self.home_ctrl = build_apartment_model()
@@ -995,7 +1074,7 @@ class MicroDuckApartmentEnv:
 
     def load_layout(self, clutter_seed: int | None = None, *, forced_block_door: int | None = None) -> Layout:
         return self.apply_layout(resolve_layout(
-            self.layout_seed, self.layout_path, clutter_seed,
+            self.layout_seed, self.layout_path, clutter_seed, aliased_maze = self.aliased_maze,
             block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, forced_block_door = forced_block_door,
         ))
 
@@ -1035,6 +1114,15 @@ class MicroDuckApartmentEnv:
         dist = np.where(self._ray_dist >= 0., self._ray_dist, LIDAR_MAX_RANGE)
         return np.clip((dist - ROBOT_RADIUS) / (LIDAR_MAX_RANGE - ROBOT_RADIUS), 0., 1.).astype(np.float32)
 
+    def _render_stereo(self) -> np.ndarray:
+        mujoco.mj_camlight(self.model, self.data)
+        bind_gl_ctx(self._stereo_renderer)
+        views = []
+        for cam in ('stereo_left', 'stereo_right'):
+            self._stereo_renderer.update_scene(self.data, camera = cam, scene_option = self._stereo_opt)
+            views.append(self._stereo_renderer.render().transpose(2, 0, 1))
+        return np.stack(views).astype(np.uint8, copy = True)
+
     def _observe(self):
         k = self.kin
         pose = np.array([k['x'], k['y'], k['cy'], k['sy']], np.float32)
@@ -1048,16 +1136,17 @@ class MicroDuckApartmentEnv:
         self.data.mocap_pos[mid], self.data.mocap_quat[mid] = [k['x'], k['y'], CAM_HEIGHT], yaw_quat(math.atan2(k['sy'], k['cy']))
         mujoco.mj_kinematics(self.model, self.data)
         self._update_seen_blocked()
-        if not exists(self._stereo_renderer):
-            return obs, pose, np.zeros((0,), np.uint8)
+        return obs, pose, self._render_stereo() if exists(self._stereo_renderer) else np.zeros((0,), np.uint8)
 
-        mujoco.mj_camlight(self.model, self.data)
-        bind_gl_ctx(self._stereo_renderer)
-        views = []
-        for cam in ('stereo_left', 'stereo_right'):
-            self._stereo_renderer.update_scene(self.data, camera = cam, scene_option = self._stereo_opt)
-            views.append(self._stereo_renderer.render().transpose(2, 0, 1))
-        return obs, pose, np.stack(views).astype(np.uint8, copy = True)
+    def render_stereo_at(self, x: float, y: float, yaw: float) -> np.ndarray:
+        """Fast exact kinematic stereo render at (x, y, yaw) for visual localizer dataset generation."""
+        assert exists(self._stereo_renderer), 'render_stereo_at requires render_stereo=True'
+        self.data.qpos[:len(self.home_qpos)] = self.home_qpos
+        self.data.qpos[:2], self.data.qpos[3:7] = [x, y], yaw_quat(yaw)
+        mid = self.pool_ids['stereo_rig_mid']
+        self.data.mocap_pos[mid], self.data.mocap_quat[mid] = [x, y, CAM_HEIGHT], yaw_quat(yaw)
+        mujoco.mj_kinematics(self.model, self.data)
+        return self._render_stereo()
 
     def room_of(self, x: float, y: float) -> str:
         return next((rn for rn, box in self.layout.rooms.items() if in_box(x, y, box, 0.05)), next(iter(self.layout.rooms)))
@@ -1139,11 +1228,11 @@ class MicroDuckApartmentEnv:
         trunc = (self.step_count >= self.horizon) and not (fell or (hit_obs and fail_on_collision))
         return (*self._observe(), fell, trunc, hit_obs)
 
-def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, horizon: int, seed: int, block_doorways: bool, door_block_prob: float, render_stereo: bool):
+def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, horizon: int, seed: int, block_doorways: bool, door_block_prob: float, render_stereo: bool, aliased_maze: bool):
     torch.set_num_threads(1)
     env = MicroDuckApartmentEnv(
         LearnedCommandWalker(Path(ckpt_str)), layout_seed, layout_path, horizon, seed,
-        block_doorways = block_doorways, door_block_prob = door_block_prob, render_stereo = render_stereo,
+        block_doorways = block_doorways, door_block_prob = door_block_prob, render_stereo = render_stereo, aliased_maze = aliased_maze,
     )
     conn.send('ready')
     try:
@@ -1162,12 +1251,12 @@ def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, 
 class SubprocVecEnv:
     def __init__(
         self, ckpt: Path, layout_seed: int, layout_path: str | None, num_envs: int, horizon: int, seed: int,
-        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True,
+        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False,
     ):
         ctx, self.conns, self.procs = mp.get_context('spawn'), [], []
         for i in range(num_envs):
             parent, child = ctx.Pipe()
-            args = (child, str(ckpt), layout_seed, layout_path, horizon, seed + 100 * i, block_doorways, door_block_prob, render_stereo)
+            args = (child, str(ckpt), layout_seed, layout_path, horizon, seed + 100 * i, block_doorways, door_block_prob, render_stereo, aliased_maze)
             proc = ctx.Process(target = _apt_worker, args = args, daemon = True)
             proc.start()
             child.close()
@@ -1208,13 +1297,158 @@ class SubprocVecEnv:
 
 # models
 
-def stereo_to_float(u8: Tensor, augment: bool = False) -> Tensor:
+def stereo_to_float(u8: Tensor, augment: bool = False, noise_std: float = 0.) -> Tensor:
     x = u8.float() * (2. / 255.) - 1.
     if not augment:
         return x
-    s = torch.empty((x.shape[0], 1, 1, 1, 1), device = x.device, dtype = x.dtype).uniform_(0.92, 1.08)
-    t = torch.empty((x.shape[0], 1, 1, 1, 1), device = x.device, dtype = x.dtype).uniform_(-0.06, 0.06)
-    return (x * s + t).clamp(-1., 1.)
+    b_shape = (x.shape[0], *((1,) * (x.ndim - 1)))
+    s = torch.empty(b_shape, device = x.device, dtype = x.dtype).uniform_(0.92, 1.08)
+    t = torch.empty(b_shape, device = x.device, dtype = x.dtype).uniform_(-0.06, 0.06)
+    x = x * s + t
+    if noise_std > 0.:
+        x = x + torch.randn_like(x) * noise_std
+    return x.clamp(-1., 1.)
+
+def stereo_to_stacked9(stereo_f: Tensor) -> Tensor:
+    """Stack [left_RGB, right_RGB, left_RGB - right_RGB] for pixel-aligned stereo disparity cues."""
+    left, right = stereo_f[..., 0, :, :, :], stereo_f[..., 1, :, :, :]
+    return safe_cat((left, right, left - right), dim = -3)
+
+class LocalizerPred(NamedTuple):
+    xy: Tensor          # (..., 2) normalized 2D coords (world = xy * POS_SCALE)
+    cs: Tensor          # (..., 2) unit heading (cos(yaw), sin(yaw))
+    std_xy: Tensor      # (..., 2) predicted axis-aligned std in meters
+    kappa: Tensor       # (..., 1) von Mises heading concentration
+    conf_xy: Tensor     # (..., 1) calibrated position confidence in (0, 1]
+    conf_yaw: Tensor    # (..., 1) calibrated heading confidence in (0, 1)
+    grid_logits: Tensor # (..., LOC_GRID_CELLS) coarse 2D spatial belief logits
+    feat: Tensor        # (..., DIM_LOC_FEAT) normalized localization embedding
+
+    @property
+    def pose_norm(self) -> Tensor:
+        return safe_cat((self.xy, self.cs), dim = -1)
+
+    @property
+    def pose_world(self) -> Tensor:
+        return safe_cat((self.xy * self.xy.new_tensor(POS_SCALE), self.cs), dim = -1)
+
+    @property
+    def conf_vec(self) -> Tensor:
+        return safe_cat((self.conf_xy, self.conf_yaw, self.std_xy / self.std_xy.new_tensor(POS_SCALE)), dim = -1)
+
+def vision_only_state(pred: LocalizerPred, prev_action: Tensor) -> tuple[Tensor, Tensor]:
+    """Pack localizer pose/confidence + previous command as actor state (zero oracle pose/obs)."""
+    return safe_cat((pred.pose_norm, pred.conf_vec, prev_action), dim = -1), pred.feat
+
+class StereoVisualLocalizer(nn.Module):
+    """
+    Recurrent stereo-vision 2D pose localizer with calibrated heteroscedastic confidence.
+    Single-frame branch (`localize_frame`) maps a stereo pair to (xy, heading, std, kappa, spatial belief, feat)
+    and also supports future image-based destinations (`encode_destination`); the GRU branch fuses observations
+    with previous commands over time.
+    """
+    def __init__(self, dim_vis: int = 64, depth_vis: int = 3, dim_mem: int = 192, dim_feat: int = DIM_LOC_FEAT):
+        super().__init__()
+        self.dim_vis, self.depth_vis, self.dim_mem, self.dim_feat = dim_vis, depth_vis, dim_mem, dim_feat
+        self.vision = VisionSimba(
+            dim = dim_vis, channels = 3 * VISION_C, dim_out = 192, depth = depth_vis, expansion_factor = 2., dim_proj = 16,
+            image_size = (VISION_H, VISION_W), downsample_factor = 2, coord_conv = True, pool_weight = 0., num_views = 1,
+        )
+        self.vis_norm = nn.RMSNorm(self.vision.dim_out)
+        self.frame_mlp = NormedResidualMLP(self.vision.dim_out, 256, 192, depth = 2)
+        self.frame_grid = nn.Linear(192, LOC_GRID_CELLS)
+        self.frame_pose = nn.Linear(192, 7)
+        self.frame_feat = nn.Sequential(nn.Linear(192, dim_feat), nn.SiLU(), nn.RMSNorm(dim_feat))
+
+        self.mem_drop = nn.Dropout(0.10)
+        self.mem_in = nn.Sequential(nn.Linear(192 + LOC_GRID_CELLS + 8 + DIM_CMD, dim_mem), nn.SiLU(), nn.RMSNorm(dim_mem))
+        self.gru, self.mem_norm = nn.GRU(dim_mem, dim_mem, batch_first = True), nn.RMSNorm(dim_mem)
+        self.rec_grid = nn.Linear(dim_mem, LOC_GRID_CELLS)
+        self.rec_pose = nn.Linear(dim_mem, 7)
+        self.rec_feat = nn.Sequential(nn.Linear(dim_mem, dim_feat), nn.SiLU(), nn.RMSNorm(dim_feat))
+
+        xs = torch.linspace(-1. + 1. / LOC_GRID_NX, 1. - 1. / LOC_GRID_NX, LOC_GRID_NX)
+        ys = torch.linspace(-1. + 1. / LOC_GRID_NY, 1. - 1. / LOC_GRID_NY, LOC_GRID_NY)
+        gx, gy = torch.meshgrid(xs, ys, indexing = 'ij')
+        self.register_buffer('grid_centers', rearrange(torch.stack((gx, gy), dim = -1), 'nx ny d -> (nx ny) d'))
+
+    def to_config(self) -> dict:
+        return dict(dim_vis = self.dim_vis, depth_vis = self.depth_vis, dim_mem = self.dim_mem, dim_feat = self.dim_feat)
+
+    @classmethod
+    def from_checkpoint(cls, saved: dict, device: torch.device) -> StereoVisualLocalizer:
+        cfg = saved.get('localizer_cfg', {})
+        loc = cls(**{k: int(cfg[k]) for k in ('dim_vis', 'depth_vis', 'dim_mem', 'dim_feat') if k in cfg}).to(device)
+        loc.load_state_dict(saved['localizer'])
+        return loc
+
+    def _parse(self, raw: Tensor, grid_logits: Tensor, feat: Tensor) -> LocalizerPred:
+        xy = 1.05 * raw[..., :2].tanh()
+        std_xy = raw[..., 2:4].clamp(-4.2, 0.7).exp()
+        cs = F.normalize(raw[..., 4:6], dim = -1, eps = 1e-6)
+        kappa = F.softplus(raw[..., 6:7]).clamp(min = 1e-3, max = 100.)
+        conf_xy = (-std_xy.norm(dim = -1, keepdim = True) / 0.35).exp()
+        conf_yaw = kappa / (kappa + 2.0)
+        return LocalizerPred(xy, cs, std_xy, kappa, conf_xy, conf_yaw, grid_logits, feat)
+
+    def _gru_inputs(self, fh: Tensor, fp: LocalizerPred, prev_action: Tensor) -> Tensor:
+        feats = (fh, fp.grid_logits.softmax(dim = -1), fp.xy, fp.cs, fp.conf_xy, fp.conf_yaw, fp.std_xy.log(), prev_action)
+        return self.mem_in(self.mem_drop(safe_cat(feats, dim = -1)))
+
+    def encode_frame_features(self, stereo_rgb: Tensor) -> tuple[Tensor, LocalizerPred]:
+        fh = self.frame_mlp(self.vis_norm(self.vision(stereo_to_stacked9(stereo_rgb))))
+        return fh, self._parse(self.frame_pose(fh), self.frame_grid(fh), self.frame_feat(fh))
+
+    def localize_frame(self, stereo_rgb: Tensor) -> LocalizerPred:
+        return self.encode_frame_features(stereo_rgb)[1]
+
+    def encode_destination(
+        self, goal_xy: Tensor | None = None, goal_stereo: Tensor | None = None, *, normalized: bool = True,
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
+        """Unified destination interface: coordinate goals today, or stereo-image goals via localize_frame."""
+        if exists(goal_stereo):
+            pred = self.localize_frame(goal_stereo)
+            return pred.xy, safe_cat((pred.conf_xy, pred.conf_yaw), dim = -1), pred.feat
+        assert exists(goal_xy), 'either goal_xy or goal_stereo must be provided'
+        goal_n = goal_xy if normalized else norm_xy(goal_xy)
+        return goal_n, goal_n.new_ones((*goal_n.shape[:-1], 2)), None
+
+    def step(self, stereo_rgb: Tensor, prev_action: Tensor, h_prev: Tensor | None = None) -> tuple[LocalizerPred, Tensor]:
+        fh, fp = self.encode_frame_features(stereo_rgb)
+        mem_out, h_next = self.gru(rearrange(self._gru_inputs(fh, fp, prev_action), 'b d -> b 1 d'), h_prev)
+        mem = self.mem_norm(mem_out[:, 0])
+        return self._parse(self.rec_pose(mem), self.rec_grid(mem), self.rec_feat(mem)), h_next
+
+    def forward_sequence(self, stereo_valid: Tensor, prev_action_seq: Tensor, valid_mask: Tensor) -> tuple[LocalizerPred, LocalizerPred]:
+        fh_valid, fp_valid = self.encode_frame_features(stereo_valid)
+        fh_gru = decay_grad(fh_valid, 0.25) if self.training else fh_valid
+        gin_valid = self._gru_inputs(fh_gru, fp_valid, prev_action_seq[valid_mask])
+        gin_seq = gin_valid.new_zeros((*valid_mask.shape, self.dim_mem))
+        gin_seq[valid_mask] = gin_valid
+        mem_seq = self.mem_norm(self.gru(gin_seq)[0])
+        return fp_valid, self._parse(self.rec_pose(mem_seq), self.rec_grid(mem_seq), self.rec_feat(mem_seq))
+
+    def loss(self, pred: LocalizerPred, pose_true: Tensor, valid_mask: Tensor | None = None) -> tuple[Tensor, dict]:
+        scale = pose_true.new_tensor(POS_SCALE)
+        xy_true_n, cs_true = pose_true[..., :2] / scale, pose_true[..., 2:4]
+        err_m, std = (pred.xy - xy_true_n) * scale, pred.std_xy
+
+        # beta-NLL (beta=0.5) + Smooth-L1 anchor for calibrated 2D position
+        per_xy = reduce(std.detach() * 0.5 * ((err_m / std).square() + 2. * std.log()), '... d -> ...', 'sum')
+        per_l1 = reduce(F.smooth_l1_loss(err_m, torch.zeros_like(err_m), beta = 0.08, reduction = 'none'), '... d -> ...', 'sum')
+
+        # exact von Mises NLL on S^1 + cosine alignment for calibrated heading
+        cos_err = reduce(pred.cs * cs_true, '... d -> ... 1', 'sum')
+        per_yaw = (pred.kappa * (1. - cos_err) + torch.special.i0e(pred.kappa).clamp(min = 1e-12).log()).squeeze(-1)
+        per_cos = (1. - cos_err).squeeze(-1)
+
+        # soft Gaussian 2D spatial grid CE for multimodal place-recognition belief
+        dist_sq = reduce(((xy_true_n[..., None, :] - self.grid_centers) * scale).square(), '... c d -> ... c', 'sum')
+        per_grid = -reduce((-dist_sq / (2. * 0.22 ** 2)).softmax(dim = -1) * pred.grid_logits.log_softmax(dim = -1), '... c -> ...', 'sum')
+
+        tot = masked_mean(per_xy + 0.5 * per_l1 + per_yaw + per_cos + 0.5 * per_grid, valid_mask)
+        pos_cm = masked_mean(err_m.detach().norm(dim = -1), valid_mask) * 100.
+        return tot, dict(pos_cm = float(pos_cm.item()), loss = float(tot.item()))
 
 class LidarDoorwayTeacher(nn.Module):
     """Training-only Stage 2A privileged teacher (onboard + lidar + topology embedding)."""
@@ -1232,9 +1466,12 @@ class StereoVisionApartmentActor(nn.Module):
     def __init__(
         self, dim_state_in: int = DIM_ONBOARD, dim_event: int = DIM_EVENT, dim_hidden: int = 256, num_views: int = VISION_VIEWS,
         *, recurrent: bool = False, dim_mem: int = 128, num_doors: int = 0, dim_vis: int = 32, depth_vis: int = 2, res_head: bool = False,
+        vision_only: bool = False, dim_loc_feat: int = DIM_LOC_FEAT,
     ):
         super().__init__()
+        recurrent = recurrent or vision_only
         self.dim_state_in, self.recurrent, self.dim_mem, self.num_doors = dim_state_in, recurrent, dim_mem, num_doors
+        self.vision_only, self.dim_loc_feat = vision_only, (dim_loc_feat if vision_only else 0)
         self.num_topos = (num_doors + 1) if (recurrent and num_doors > 0) else 0
         self.vision = VisionSimba(
             dim = dim_vis, channels = VISION_C, dim_out = 64, depth = depth_vis, expansion_factor = 2., dim_proj = 16,
@@ -1242,12 +1479,14 @@ class StereoVisionApartmentActor(nn.Module):
             num_views = num_views, share_params = True, view_embed_mode = 'add', combine_views = 'concat',
         )
         self.vis_norm = nn.RMSNorm(self.vision.dim_out)
-        self.state_enc = nn.Sequential(nn.Linear(dim_state_in + dim_event + self.num_topos, 128), nn.SiLU(), nn.RMSNorm(128))
+        state_dim = (DIM_POSE + DIM_LOC_CONF + DIM_CMD) if vision_only else dim_state_in
+        mem_ctx_dim = (DIM_POSE + DIM_LOC_CONF + DIM_CMD) if vision_only else DIM_POSE
+        self.state_enc = nn.Sequential(nn.Linear(state_dim + dim_event + self.num_topos, 128), nn.SiLU(), nn.RMSNorm(128))
         if recurrent:
-            self.mem_in = nn.Sequential(nn.Linear(self.vision.dim_out + DIM_POSE, dim_mem), nn.SiLU(), nn.RMSNorm(dim_mem))
+            self.mem_in = nn.Sequential(nn.Linear(self.vision.dim_out + mem_ctx_dim, dim_mem), nn.SiLU(), nn.RMSNorm(dim_mem))
             self.gru, self.mem_norm = nn.GRU(dim_mem, dim_mem, batch_first = True), nn.RMSNorm(dim_mem)
             self.topo_belief_head = nn.Linear(dim_mem, self.num_topos) if self.num_topos > 0 else None
-            net_in = self.vision.dim_out + dim_mem + self.num_topos + 128
+            net_in = self.vision.dim_out + self.dim_loc_feat + dim_mem + self.num_topos + 128
             self.net = NormedResidualMLP(net_in, dim_hidden, DIM_CMD, depth = 5) if res_head else MLP(net_in, dim_hidden, dim_hidden, dim_hidden, DIM_CMD, activation = nn.SiLU())
         else:
             self.mem_in = self.gru = self.mem_norm = self.topo_belief_head = None
@@ -1259,34 +1498,41 @@ class StereoVisionApartmentActor(nn.Module):
             num_views = int(saved.get('vision_views', VISION_VIEWS)), recurrent = bool(saved.get('recurrent', False)),
             dim_mem = int(saved.get('dim_mem', 128)), num_doors = int(saved.get('num_doors', 0)),
             dim_vis = int(saved.get('dim_vis', 32)), depth_vis = int(saved.get('depth_vis', 2)), res_head = bool(saved.get('res_head', False)),
+            vision_only = bool(saved.get('vision_only', False)), dim_loc_feat = int(saved.get('dim_loc_feat', DIM_LOC_FEAT)),
         ).to(device)
         actor.load_state_dict(saved['actor'])
         return actor
 
-    def act_from_features(self, state_onboard: Tensor, vis: Tensor, event: Tensor, mem: Tensor | None = None, topo_probs: Tensor | None = None) -> Tensor:
-        ev = resolve_event(state_onboard, event)
-        st = self.state_enc(safe_cat((state_onboard, ev, topo_probs) if (self.recurrent and exists(topo_probs)) else (state_onboard, ev), dim = -1))
-        parts = (vis, mem, topo_probs, st) if self.recurrent else (vis, st)
+    def act_from_features(
+        self, state: Tensor, vis: Tensor, event: Tensor,
+        mem: Tensor | None = None, topo_probs: Tensor | None = None, loc_feat: Tensor | None = None,
+    ) -> Tensor:
+        ev = resolve_event(state, event)
+        st = self.state_enc(safe_cat((state, ev, topo_probs) if (self.recurrent and exists(topo_probs)) else (state, ev), dim = -1))
+        parts = (vis, loc_feat, mem, topo_probs, st) if self.recurrent else (vis, st)
         return self.net(safe_cat(tuple(p for p in parts if exists(p)), dim = -1)).tanh()
 
-    def encode_sequence(self, pose_seq: Tensor, stereo_valid: Tensor, valid_mask: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+    def encode_sequence(self, ctx_seq: Tensor, stereo_valid: Tensor, valid_mask: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
         vis_flat = self.vis_norm(self.vision(stereo_valid))
         vis_seq = vis_flat.new_zeros((*valid_mask.shape, self.vision.dim_out))
         vis_seq[valid_mask] = vis_flat
-        mem_seq = self.mem_norm(self.gru(self.mem_in(safe_cat((vis_seq, pose_seq), dim = -1)))[0])
+        mem_seq = self.mem_norm(self.gru(self.mem_in(safe_cat((vis_seq, ctx_seq), dim = -1)))[0])
         return vis_flat, vis_seq, mem_seq, self.topo_belief_head(mem_seq) if exists(self.topo_belief_head) else None
 
-    def step_recurrent(self, state_onboard: Tensor, stereo_rgb: Tensor, event: Tensor, h_prev: Tensor | None = None) -> tuple[Tensor, Tensor | None, Tensor | None]:
+    def step_recurrent(
+        self, state: Tensor, stereo_rgb: Tensor, event: Tensor, h_prev: Tensor | None = None, *, loc_feat: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
         vis = self.vis_norm(self.vision(stereo_rgb))
         if not self.recurrent:
-            return self.act_from_features(state_onboard, vis, event), None, None
-        mem_out, h_next = self.gru(rearrange(self.mem_in(safe_cat((vis, state_onboard[..., :DIM_POSE]), dim = -1)), 'b d -> b 1 d'), h_prev)
+            return self.act_from_features(state, vis, event), None, None
+        mem_ctx = state if self.vision_only else state[..., :DIM_POSE]
+        mem_out, h_next = self.gru(rearrange(self.mem_in(safe_cat((vis, mem_ctx), dim = -1)), 'b d -> b 1 d'), h_prev)
         mem = self.mem_norm(mem_out[:, 0])
         topo_probs = self.topo_belief_head(mem).softmax(dim = -1) if exists(self.topo_belief_head) else None
-        return self.act_from_features(state_onboard, vis, event, mem, topo_probs), h_next, topo_probs
+        return self.act_from_features(state, vis, event, mem, topo_probs, loc_feat), h_next, topo_probs
 
-    def forward(self, state_onboard: Tensor, stereo_rgb: Tensor, event: Tensor, h_prev: Tensor | None = None) -> Tensor:
-        return self.step_recurrent(state_onboard, stereo_rgb, event, h_prev = h_prev)[0]
+    def forward(self, state: Tensor, stereo_rgb: Tensor, event: Tensor, h_prev: Tensor | None = None) -> Tensor:
+        return self.step_recurrent(state, stereo_rgb, event, h_prev = h_prev)[0]
 
 class TwinSurvivalCritic(nn.Module):
     def __init__(self, dim_state: int = DIM_CRITIC_OBS, dim_action: int = DIM_CMD, dim_act_embed: int = 64, dim_hidden: int = 192, depth: int = 2):
@@ -1306,9 +1552,43 @@ class TwinSurvivalCritic(nn.Module):
 
 # evaluation & visualization
 
+def _draw_layout_obstacles(ax, lay: Layout, *, facecolor: str = '#e9e5de'):
+    styles = dict(outer_wall = ('#362e28', 5), wall = ('#55493f', 2), furniture = ('#8b6f56', 3), clutter = ('#d95f36', 4))
+    ax.set_facecolor(facecolor)
+    for g in lay.obstacles:
+        fc, z = ('#e63946', 6) if g.kind.startswith('door_blocker_') else styles.get(g.kind, ('#55493f', 2))
+        if g.shape != 'box':
+            patch = patches.Circle((g.cx, g.cy), g.size[0], facecolor = fc, edgecolor = '#222', lw = 0.5, zorder = z)
+        else:
+            sx, sy, c, s = g.size[0], g.size[1], math.cos(g.yaw), math.sin(g.yaw)
+            verts = np.array([[-sx, -sy], [sx, -sy], [sx, sy], [-sx, sy]]) @ np.array([[c, s], [-s, c]]) + [g.cx, g.cy]
+            patch = patches.Polygon(verts, closed = True, facecolor = fc, edgecolor = '#222', lw = 0.5, zorder = z)
+        ax.add_patch(patch)
+
+def _plot_traj_ellipses(ax, tr: np.ndarray, pr: np.ndarray, sd: np.ndarray, *, true_color: str = '#1db954', stride: int = 4, label: bool = False):
+    ax.plot(tr[:, 0], tr[:, 1], '-', color = true_color, lw = 2.2, zorder = 7, label = 'True path' if label else None)
+    ax.plot(pr[:, 0], pr[:, 1], '--', color = '#00a8e8', lw = 1.7, zorder = 8, label = 'Localizer est.' if label else None)
+    ax.scatter([tr[0, 0]], [tr[0, 1]], c = '#1f77b4', s = 34, edgecolors = '#111', zorder = 9, label = 'Start' if label else None)
+    for t in range(0, len(pr), max(1, stride)):
+        ax.add_patch(patches.Ellipse((pr[t, 0], pr[t, 1]), 2. * sd[t, 0], 2. * sd[t, 1], facecolor = 'none', edgecolor = '#00a8e8', lw = 0.7, alpha = 0.38, zorder = 6))
+
+def _finish_apt_ax(ax, title: str):
+    ax.set(xlim = (-HALF_W - 0.08, HALF_W + 0.08), ylim = (-HALF_H - 0.08, HALF_H + 0.08), aspect = 'equal', xticks = [], yticks = [], title = title)
+
+def _save_fig(out_path: Path, *, tight: bool = False):
+    if tight:
+        plt.tight_layout()
+    out_path.parent.mkdir(parents = True, exist_ok = True)
+    plt.savefig(str(out_path), bbox_inches = 'tight')
+    plt.close()
+
+def _plot_median_iqr(ax, ts: np.ndarray, arr: np.ndarray, color: str, ls: str, label: str, fmt: str):
+    med, q25, q75 = np.median(arr, axis = 0), np.percentile(arr, 25, axis = 0), np.percentile(arr, 75, axis = 0)
+    ax.plot(ts, med, ls, color = color, lw = 2.2, label = f'{label}: t=0 {fmt(med[0])} → t={ts[-1]} {fmt(med[-1])}')
+    ax.fill_between(ts, q25, q75, color = color, alpha = 0.16)
+
 @torch.no_grad()
 def save_distance_map(crls: nn.ModuleList | LatentRolloutContrastiveRL, env: MicroDuckApartmentEnv, device: torch.device, out_path: Path, title: str):
-    styles = dict(outer_wall = ('#362e28', 5), wall = ('#55493f', 2), furniture = ('#8b6f56', 3), clutter = ('#d95f36', 4))
     crl_list = crls if isinstance(crls, nn.ModuleList) else nn.ModuleList([crls])
     if env.block_doorways and len(crl_list) > 1:
         base_lay = env.load_layout(clutter_seed = 999_001, forced_block_door = -1)
@@ -1319,7 +1599,8 @@ def save_distance_map(crls: nn.ModuleList | LatentRolloutContrastiveRL, env: Mic
         ]
     else:
         base_lay = env.load_layout(clutter_seed = 999_001)
-        pref = [r for r in ('bathroom', 'closet', 'kitchen', 'living') if r in base_lay.rooms]
+        pref_keys = ('r00', 'r40', 'r02', 'r42') if env.aliased_maze else ('bathroom', 'closet', 'kitchen', 'living')
+        pref = [r for r in pref_keys if r in base_lay.rooms]
         panels = [(gr, None, 0, f'{title} -> {gr.upper()}') for gr in (pref + [r for r in base_lay.rooms if r not in pref])[:4]]
 
     fig, axes = plt.subplots(2, 2, figsize = (12., 7.2), dpi = 130)
@@ -1332,55 +1613,174 @@ def save_distance_map(crls: nn.ModuleList | LatentRolloutContrastiveRL, env: Mic
             z_pts = enc_g(cast_tensor(lay.free_points, device = device))
             dists = crl_k._pair_distance(z_pts, enc_g(cast_tensor(goal_xy[None], device = device)).expand_as(z_pts)).cpu().numpy()
 
-        ax.set_facecolor('#d4d8da')
-        for g in lay.obstacles:
-            fc, z = ('#e63946', 6) if g.kind.startswith('door_blocker_') else styles.get(g.kind, ('#55493f', 2))
-            if g.shape != 'box':
-                patch = patches.Circle((g.cx, g.cy), g.size[0], facecolor = fc, edgecolor = '#222', lw = 0.5, zorder = z)
-            else:
-                sx, sy, c, s = g.size[0], g.size[1], math.cos(g.yaw), math.sin(g.yaw)
-                verts = np.array([[-sx, -sy], [sx, -sy], [sx, sy], [-sx, sy]]) @ np.array([[c, s], [-s, c]]) + [g.cx, g.cy]
-                patch = patches.Polygon(verts, closed = True, facecolor = fc, edgecolor = '#222', lw = 0.5, zorder = z)
-            ax.add_patch(patch)
+        _draw_layout_obstacles(ax, lay, facecolor = '#d4d8da')
         ax.scatter(lay.free_points[:, 0], lay.free_points[:, 1], c = dists, cmap = 'viridis_r', s = 14, alpha = 0.85, zorder = 1)
         ax.scatter([goal_xy[0]], [goal_xy[1]], c = '#1db954', edgecolors = '#111', s = 80, marker = '*', zorder = 7)
-        ax.set(xlim = (-HALF_W - 0.08, HALF_W + 0.08), ylim = (-HALF_H - 0.08, HALF_H + 0.08), aspect = 'equal', xticks = [], yticks = [], title = ptitle)
+        _finish_apt_ax(ax, ptitle)
     for ax in axes.flat[len(panels):]:
         ax.axis('off')
-    plt.tight_layout()
-    out_path.parent.mkdir(parents = True, exist_ok = True)
-    plt.savefig(str(out_path), bbox_inches = 'tight')
-    plt.close()
+    _save_fig(out_path, tight = True)
+
+def save_localizer_eval_plot(
+    lay_fn, true_trajs: np.ndarray, pred_trajs: np.ndarray, pred_stds: np.ndarray, traj_cseeds: np.ndarray,
+    frame_errs: np.ndarray, frame_stds: np.ndarray, rec_errs: np.ndarray, rec_stds: np.ndarray,
+    out_path: Path, title: str,
+):
+    picks = np.argsort(np.linalg.norm(true_trajs[:, -1] - true_trajs[:, 0], axis = -1))[::-1][:4]
+    fig = plt.figure(figsize = (14.2, 6.4), dpi = 135)
+    gs = fig.add_gridspec(2, 3, width_ratios = [1.0, 1.0, 1.25], wspace = 0.14, hspace = 0.18)
+
+    for idx, ti in enumerate(picks):
+        ax = fig.add_subplot(gs[idx // 2, idx % 2])
+        _draw_layout_obstacles(ax, lay_fn(int(traj_cseeds[ti])))
+        tr, pr, sd = true_trajs[ti], pred_trajs[ti], pred_stds[ti]
+        _plot_traj_ellipses(ax, tr, pr, sd, stride = 4, label = idx == 0)
+        if idx == 0:
+            ax.legend(loc = 'lower right', fontsize = 7.5, framealpha = 0.9)
+        err_cm = float(np.median(np.linalg.norm(pr[4:] - tr[4:], axis = -1))) * 100.
+        _finish_apt_ax(ax, f'Val Traj #{int(ti)} (med={err_cm:.1f}cm)')
+
+    ax_cal = fig.add_subplot(gs[:, 2])
+    fe_cm, fs_cm = frame_errs.ravel() * 100., frame_stds.ravel() * 100.
+    re_cm, rs_cm = rec_errs.ravel() * 100., rec_stds.ravel() * 100.
+    lim = float(np.clip(np.percentile(np.concatenate((fe_cm, fs_cm, re_cm, rs_cm)), 97), 20., 65.))
+    for xs, ys, col, name, alpha in ((fs_cm, fe_cm, '#1f77b4', 'Single-frame', 0.16), (rs_cm, re_cm, '#e63946', 'Recurrent', 0.20)):
+        ax_cal.scatter(xs[::2], ys[::2], s = 7, alpha = alpha, color = col)
+        qs = np.quantile(xs, np.linspace(0., 1., 9))
+        bins = [(float(xs[m].mean()), float(np.sqrt((ys[m] ** 2).mean()))) for a, b in zip(qs[:-1], qs[1:]) if (m := (xs >= a) & (xs <= b)).sum() >= 8]
+        if bins:
+            ax_cal.plot(*zip(*bins), '-o', color = col, lw = 2.0, ms = 4.5, label = f'{name} (r={safe_corr(xs, ys):.2f})')
+    ax_cal.plot([0, lim], [0, lim], 'k--', lw = 1.2, alpha = 0.7, label = 'Ideal (RMS = σ)')
+    ax_cal.axhline(GOAL_RADIUS * 100., color = '#1db954', ls = ':', lw = 1.2, label = f'Goal radius ({GOAL_RADIUS * 100:.0f}cm)')
+    ax_cal.set(xlim = (0, lim), ylim = (0, lim), xlabel = 'Predicted Uncertainty ||σ_xy|| (cm)', ylabel = 'True Position Error / Binned RMS (cm)', title = 'Uncertainty Calibration')
+    ax_cal.grid(True, alpha = 0.25)
+    ax_cal.legend(loc = 'upper left', fontsize = 8)
+    fig.suptitle(title, fontsize = 11.5, y = 0.99)
+    _save_fig(out_path)
+
+def save_maze_memory_plot(lay: Layout, ev: dict, out_path: Path, title: str):
+    """Negative-control plot: memoryless ambiguity at t=0 collapsing via recurrent memory across rooms."""
+    fe_cm, re_cm = ev['frame_errs'] * 100., ev['rec_errs'] * 100.
+    fc, rc = ev['frame_confs'], ev['rec_confs']
+    fs_cm, rs_cm = ev['frame_stds'] * 100., ev['rec_stds'] * 100.
+    tr_all, pr_all, sd_all, gp_all = ev['true_trajs'], ev['pred_trajs'], ev['pred_stds'], ev['rec_grid_probs']
+    ts = np.arange(re_cm.shape[1])
+
+    fig = plt.figure(figsize = (15.4, 7.8), dpi = 140)
+    gs = fig.add_gridspec(2, 4, height_ratios = [1.05, 1.0], wspace = 0.28, hspace = 0.28)
+
+    ax_err = fig.add_subplot(gs[0, :2])
+    _plot_median_iqr(ax_err, ts, fe_cm, '#1f77b4', '--', 'Memoryless (single-frame)', lambda v: f'{v:.0f}cm')
+    _plot_median_iqr(ax_err, ts, re_cm, '#e63946', '-', 'Recurrent (with memory)', lambda v: f'{v:.0f}cm')
+    ax_err.axhline(GOAL_RADIUS * 100., color = '#1db954', ls = ':', lw = 1.3, label = f'Goal radius ({GOAL_RADIUS * 100:.0f}cm)')
+    ax_err.set(xlabel = 'Timestep t (0.5s/step)', ylabel = 'Position Error (cm, median ± IQR)', title = 'Localization Error Over Time')
+    ax_err.grid(True, alpha = 0.25)
+    ax_err.legend(loc = 'upper right', fontsize = 8.2)
+
+    ax_c = fig.add_subplot(gs[0, 2:])
+    _plot_median_iqr(ax_c, ts, fc, '#1f77b4', '--', 'Memoryless conf_xy', lambda v: f'{v:.2f}')
+    _plot_median_iqr(ax_c, ts, rc, '#e63946', '-', 'Recurrent conf_xy', lambda v: f'{v:.2f}')
+    ax_c.set(xlabel = 'Timestep t (0.5s/step)', ylabel = 'Predicted Confidence conf_xy', ylim = (0., 1.02), title = 'Calibrated Confidence & Uncertainty Over Time')
+    ax_c.grid(True, alpha = 0.25)
+    ax_s = ax_c.twinx()
+    ax_s.plot(ts, np.median(rs_cm, axis = 0), ':', color = '#6c757d', lw = 1.6, label = 'Recurrent ||σ_xy|| (cm)')
+    ax_s.plot(ts, np.median(fs_cm, axis = 0), '-.', color = '#90a4ae', lw = 1.2, label = 'Memoryless ||σ_xy|| (cm)')
+    ax_s.set_ylabel('Predicted ||σ_xy|| (cm)', color = '#555')
+    h1, l1 = ax_c.get_legend_handles_labels()
+    h2, l2 = ax_s.get_legend_handles_labels()
+    ax_c.legend(h1 + h2, l1 + l2, loc = 'center right', fontsize = 7.6, framealpha = 0.92)
+
+    # Pick a representative multi-room trajectory with clear bimodal -> unimodal belief collapse
+    gain = re_cm[:, 0] - np.median(re_cm[:, -8:], axis = -1)
+    ti = int(np.argmax(gain * (np.linalg.norm(tr_all[:, -1] - tr_all[:, 0], axis = -1) > 1.2)))
+    for idx, tk in enumerate((0, min(14, ts[-1]), min(32, ts[-1]), int(ts[-1]))):
+        ax = fig.add_subplot(gs[1, idx])
+        _draw_layout_obstacles(ax, lay, facecolor = '#f3f0ea')
+        grid = gp_all[ti, tk].reshape(LOC_GRID_NX, LOC_GRID_NY).T
+        ax.imshow(grid, origin = 'lower', extent = (-HALF_W, HALF_W, -HALF_H, HALF_H), cmap = 'YlOrRd', alpha = 0.72, vmin = 0., vmax = max(0.08, float(grid.max())), zorder = 1)
+        tr, pr, sd = tr_all[ti, :tk + 1], pr_all[ti, tk], sd_all[ti, tk]
+        ax.plot(tr[:, 0], tr[:, 1], '-', color = '#1db954', lw = 2.0, zorder = 7, label = 'True path' if idx == 0 else None)
+        ax.scatter([tr[-1, 0]], [tr[-1, 1]], c = '#1db954', edgecolors = '#111', s = 70, marker = '*', zorder = 9, label = 'True pos' if idx == 0 else None)
+        ax.scatter([pr[0]], [pr[1]], c = '#00a8e8', edgecolors = '#111', s = 42, zorder = 8, label = 'Est. pos' if idx == 0 else None)
+        ax.add_patch(patches.Ellipse((pr[0], pr[1]), 2. * sd[0], 2. * sd[1], facecolor = 'none', edgecolor = '#00a8e8', lw = 1.2, alpha = 0.75, zorder = 8))
+        if idx == 0:
+            ax.legend(loc = 'lower right', fontsize = 6.8, framealpha = 0.9)
+        _finish_apt_ax(ax, f't={tk} | err={re_cm[ti, tk]:.0f}cm | conf={rc[ti, tk]:.2f}')
+
+    fig.suptitle(title, fontsize = 11.5, y = 0.99)
+    _save_fig(out_path)
+
+def save_vision_only_trajectories_plot(env: MicroDuckApartmentEnv, results: list[dict], out_path: Path, title: str):
+    picks = ([r for r in results if r['reached']][:4] + [r for r in results if not r['reached']][:2])[:4]
+    if not picks or not exists(picks[0].get('true_traj')):
+        return
+    fig, axes = plt.subplots(2, 2, figsize = (12.4, 7.6), dpi = 135)
+    for idx, (ax, r) in enumerate(zip(axes.flat, picks)):
+        _draw_layout_obstacles(ax, env.load_layout(clutter_seed = r['cseed'], forced_block_door = r.get('door')))
+        _plot_traj_ellipses(ax, r['true_traj'], r['pred_traj'], r['pred_stds'], true_color = '#1db954' if r['reached'] else '#d62728', stride = max(1, len(r['pred_traj']) // 16), label = idx == 0)
+        ax.scatter([r['goal_xy'][0]], [r['goal_xy'][1]], c = '#ffb703', edgecolors = '#111', s = 110, marker = '*', zorder = 10, label = 'Goal' if idx == 0 else None)
+        tag = f'OK {r["first_reach"]}st' if r['reached'] else ('COL' if r['collided'] else ('FELL' if r['fell'] else 'TO'))
+        _finish_apt_ax(ax, f'{r["route"]} | {tag} | loc={r["loc_err_cm"]:.1f}cm, {r["loc_yaw_deg"]:.1f}°')
+    axes.flat[0].legend(loc = 'lower right', fontsize = 7.5, framealpha = 0.9)
+    for ax in axes.flat[len(picks):]:
+        ax.axis('off')
+    fig.suptitle(title, fontsize = 11, y = 0.995)
+    _save_fig(out_path, tight = True)
 
 @torch.no_grad()
 def eval_episode(
     env: MicroDuckApartmentEnv, actor: StereoVisionApartmentActor | LidarDoorwayTeacher, device: torch.device,
     ep: dict, max_steps: int, *, render: bool = False, forced_block_door: int | None = None, blind_stereo: bool = False,
+    memoryless: bool = False, localizer: StereoVisualLocalizer | None = None,
 ) -> dict:
     goal_xy = ep['goal_xy']
     obs, pose, stereo, _ = env.reset(clutter_seed = ep['cseed'], start_xy = ep['start_xy'], start_yaw = ep['start_yaw'], forced_block_door = forced_block_door)
     renderer, cam = mujoco.Renderer(env.model, height = 540, width = 720) if render else None, mujoco.MjvCamera()
-    cam.type, cam.distance, cam.azimuth, cam.elevation, cam.lookat[:] = mujoco.mjtCamera.mjCAMERA_FREE, 5.10, 128., -54., [0.05, 0., 0.05]
+    dist_c, elev_c = (5.45, -68.) if env.aliased_maze else (5.10, -54.)
+    cam.type, cam.distance, cam.azimuth, cam.elevation, cam.lookat[:] = mujoco.mjtCamera.mjCAMERA_FREE, dist_c, 128., elev_c, [0.05, 0., 0.05]
     env.model.geom_pos[env.pool_ids['goal_marker']] = [float(goal_xy[0]), float(goal_xy[1]), 0.008] if render else [0., 0., -5.]
+    env.model.geom_pos[env.pool_ids['loc_marker']] = [0., 0., -5.]
 
     is_teacher = isinstance(actor, LidarDoorwayTeacher)
+    is_vision_only = (not is_teacher) and exists(localizer) and bool(getattr(actor, 'vision_only', False))
     num_doors = (actor.num_topos - 1) if is_teacher else actor.num_doors
-    frames, dwell, fell, collided, reached, first_reach, h_state = [], 0, False, False, False, max_steps, None
+    frames, dwell, fell, collided, reached, first_reach, h_state, loc_h = [], 0, False, False, False, max_steps, None, None
     goal_t = cast_tensor(goal_xy, device = device)[None]
+    goal_n, prev_act = norm_xy(goal_t), torch.zeros((1, DIM_CMD), device = device)
     max_door_prob = np.zeros(num_doors, np.float32) if num_doors > 0 else None
+    loc_errs, loc_yaws, loc_confs, true_traj, pred_traj, pred_stds = [], [], [], [], [], []
+    scale_np = np.array(POS_SCALE, np.float32)
 
     for st in range(1, max_steps + 1):
-        ev = world_goal_to_event(cast_tensor(pose, device = device)[None], goal_t)
         if is_teacher:
+            ev = world_goal_to_event(cast_tensor(pose, device = device)[None], goal_t)
             act_t = actor(cast_tensor(obs, device = device)[None], ev, torch.tensor([door_mask_to_topo_id(env.seen_blocked)], dtype = torch.long, device = device))
             if exists(max_door_prob) and len(env.seen_blocked):
                 max_door_prob = np.maximum(max_door_prob, env.seen_blocked)
         else:
             stereo_f = stereo_to_float(cast_tensor(stereo, dtype = torch.uint8, device = device)[None])
-            act_t, h_state, topo_p = actor.step_recurrent(
-                cast_tensor(obs[:actor.dim_state_in], device = device)[None],
-                torch.zeros_like(stereo_f) if blind_stereo else stereo_f, ev, h_prev = h_state,
-            )
+            if blind_stereo:
+                stereo_f = torch.zeros_like(stereo_f)
+            if is_vision_only:
+                # vision-only: only stereo RGB + target coords + recurrent memory (zero oracle pose/obs)
+                loc_pred, loc_h = localizer.step(stereo_f, prev_act, h_prev = None if memoryless else loc_h)
+                state_in, loc_feat = vision_only_state(loc_pred, prev_act)
+                event_in = goal_n
+                pred_xy_w, pred_cs, pred_sd = loc_pred.xy[0].cpu().numpy() * scale_np, loc_pred.cs[0].cpu().numpy(), loc_pred.std_xy[0].cpu().numpy()
+                loc_errs.append(float(np.linalg.norm(pred_xy_w - pose[:2])))
+                loc_yaws.append(math.degrees(math.acos(clamp(float(np.dot(pred_cs, pose[2:4])), -1., 1.))))
+                loc_confs.append(float(loc_pred.conf_xy[0, 0].item()))
+                true_traj.append(pose[:2].copy())
+                pred_traj.append(pred_xy_w.copy())
+                pred_stds.append(pred_sd.copy())
+                if render:
+                    env.model.geom_pos[env.pool_ids['loc_marker']] = [float(pred_xy_w[0]), float(pred_xy_w[1]), 0.005]
+            else:
+                state_in, loc_feat = cast_tensor(obs[:actor.dim_state_in], device = device)[None], None
+                event_in = world_goal_to_event(cast_tensor(pose, device = device)[None], goal_t)
+
+            act_t, h_state, topo_p = actor.step_recurrent(state_in, stereo_f, event_in, h_prev = None if memoryless else h_state, loc_feat = loc_feat)
+            prev_act = act_t
             if exists(topo_p) and exists(max_door_prob):
                 max_door_prob = np.maximum(max_door_prob, topo_p[0, 1:].cpu().numpy())
 
@@ -1396,13 +1796,24 @@ def eval_episode(
             if dwell >= 6:
                 break
 
+    env.model.geom_pos[env.pool_ids['loc_marker']] = [0., 0., -5.]
     if exists(renderer):
         close_renderer(renderer)
         bind_gl_ctx(env._stereo_renderer)
-    return dict(
-        **ep, reached = reached, first_reach = first_reach, dist = float(np.linalg.norm(pose[:2] - goal_xy)),
-        fell = fell, collided = collided, frames = frames, max_door_prob = max_door_prob,
-    )
+    res = {
+        **ep,
+        **dict(
+            reached = reached, first_reach = first_reach, dist = float(np.linalg.norm(pose[:2] - goal_xy)),
+            fell = fell, collided = collided, frames = frames, max_door_prob = max_door_prob,
+        ),
+    }
+    if loc_errs:
+        res.update(
+            loc_err_cm = float(np.median(loc_errs)) * 100., loc_err_mean_cm = float(np.mean(loc_errs)) * 100.,
+            loc_yaw_deg = float(np.median(loc_yaws)), loc_conf = float(np.mean(loc_confs)),
+            true_traj = np.asarray(true_traj, np.float32), pred_traj = np.asarray(pred_traj, np.float32), pred_stds = np.asarray(pred_stds, np.float32),
+        )
+    return res
 
 def door_route_pairs(lay: Layout) -> list[tuple[str, str, int]]:
     return [(a, b, d) for d in lay.blockable_doors for r0, r1 in (lay.doors[d].rooms,) for a, b in ((r0, r1), (r1, r0))]
@@ -1412,15 +1823,22 @@ def ep_door_prob(r: dict) -> float:
 
 def ep_stats(xs: list[dict], max_steps: int) -> dict:
     ok_st = [r['first_reach'] for r in xs if r['reached']]
-    return dict(
+    out = dict(
         reach = 100. * float(np.mean([r['reached'] for r in xs])),
         steps = float(np.mean(ok_st)) if ok_st else float(max_steps),
         col = 100. * float(np.mean([r['collided'] for r in xs])),
         det = 100. * float(np.mean([ep_door_prob(r) > 0.5 for r in xs])) if (xs and exists(xs[0]['max_door_prob'])) else 0.,
     )
+    if xs and 'loc_err_cm' in xs[0]:
+        out.update(
+            loc_cm = float(np.mean([r['loc_err_cm'] for r in xs])),
+            loc_yaw = float(np.mean([r['loc_yaw_deg'] for r in xs])),
+            loc_conf = float(np.mean([r['loc_conf'] for r in xs])),
+        )
+    return out
 
-def render_episodes(env: MicroDuckApartmentEnv, actor, device: torch.device, items: list[tuple[dict, int | None]], max_steps: int, out_path: Path):
-    frames = [f for r, fd in items for f in eval_episode(env, actor, device, r, max_steps, render = True, forced_block_door = fd)['frames']]
+def render_episodes(env: MicroDuckApartmentEnv, actor, device: torch.device, items: list[tuple[dict, int | None]], max_steps: int, out_path: Path, *, localizer = None):
+    frames = [f for r, fd in items for f in eval_episode(env, actor, device, r, max_steps, render = True, forced_block_door = fd, localizer = localizer)['frames']]
     if frames:
         out_path.parent.mkdir(parents = True, exist_ok = True)
         imageio.mimsave(str(out_path), frames, fps = 20, codec = 'libx264', quality = 8, macro_block_size = 1)
@@ -1429,12 +1847,13 @@ def render_episodes(env: MicroDuckApartmentEnv, actor, device: torch.device, ite
 def eval_paired_doorways(
     env: MicroDuckApartmentEnv, actor, device: torch.device,
     *, num_pairs: int = 8, max_steps: int = 200, video_dir: Path | None = None, video_tag: str | None = None, run_blind_ablation: bool = False,
+    localizer: StereoVisualLocalizer | None = None,
 ) -> dict:
     erng = np.random.default_rng(88_888)
     base_lay = env.load_layout(clutter_seed = 600_000, forced_block_door = -1)
     blockable, open_res, blk_res, blind_res = base_lay.blockable_doors, [], [], []
 
-    with temp_eval(actor):
+    with temp_eval(actor), temp_eval(localizer) if exists(localizer) else nullcontext():
         for i, (sr, gr, d) in enumerate(door_route_pairs(base_lay)[:num_pairs]):
             cseed, slot = 600_000 + i * 193, blockable.index(d)
             lay_open, lay_blk = env.load_layout(clutter_seed = cseed, forced_block_door = -1), env.load_layout(clutter_seed = cseed, forced_block_door = d)
@@ -1448,16 +1867,16 @@ def eval_paired_doorways(
                 route = f'{sr}->{gr} (D{d})', door = d, slot = slot, cseed = cseed,
                 start_xy = sample_clear_both(sr), goal_xy = sample_clear_both(gr), start_yaw = float(erng.uniform(-math.pi, math.pi)),
             )
-            open_res.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = -1))
-            blk_res.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = d))
+            open_res.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = -1, localizer = localizer))
+            blk_res.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = d, localizer = localizer))
             if run_blind_ablation and not isinstance(actor, LidarDoorwayTeacher):
-                blind_res.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = d, blind_stereo = True))
+                blind_res.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = d, blind_stereo = True, localizer = localizer))
 
         if exists(video_dir):
             zipped = list(zip(open_res, blk_res))
             picks = [(o, b) for o, b in zipped if o['reached'] and b['reached']][:3] or [(o, b) for o, b in zipped if b['reached']][:2] or zipped[:2]
             pfx = f'{video_tag}_' if exists(video_tag) else ''
-            render_episodes(env, actor, device, [(r, fd) for o, b in picks for r, fd in ((o, -1), (b, b['door']))], max_steps, video_dir / f'{pfx}paired_open_vs_blocked.mp4')
+            render_episodes(env, actor, device, [(r, fd) for o, b in picks for r, fd in ((o, -1), (b, b['door']))], max_steps, video_dir / f'{pfx}paired_open_vs_blocked.mp4', localizer = localizer)
 
     out = dict(
         open = ep_stats(open_res, max_steps), blk = ep_stats(blk_res, max_steps),
@@ -1471,9 +1890,10 @@ def eval_paired_doorways(
 def eval_policy(
     env: MicroDuckApartmentEnv, actor, device: torch.device,
     *, num_routes: int = 12, max_steps: int = 140, video_dir: Path | None = None, video_tag: str | None = None, run_blind_ablation: bool = False,
+    localizer: StereoVisualLocalizer | None = None,
 ) -> dict:
-    erng, results = np.random.default_rng(77_777), []
-    with temp_eval(actor):
+    erng, results, blind_open, memless_open = np.random.default_rng(77_777), [], [], []
+    with temp_eval(actor), temp_eval(localizer) if exists(localizer) else nullcontext():
         if env.block_doorways:
             base_lay = env.load_layout(clutter_seed = 500_000, forced_block_door = -1)
             blockable = base_lay.blockable_doors
@@ -1497,13 +1917,20 @@ def eval_policy(
                 route = f'{sr}->{gr} [D{d}]' if exists(d) else f'{sr}->{gr}', door = d, slot = slot,
                 cseed = cseed, start_xy = s_xy, start_yaw = float(erng.uniform(-math.pi, math.pi)), goal_xy = g_xy,
             )
-            results.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = d))
+            results.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = d, localizer = localizer))
+            if run_blind_ablation and not env.block_doorways and i < min(8, num_routes):
+                blind_open.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = d, blind_stereo = True, localizer = localizer))
+                if env.aliased_maze and exists(localizer):
+                    memless_open.append(eval_episode(env, actor, device, ep, max_steps, forced_block_door = d, memoryless = True, localizer = localizer))
 
         if exists(video_dir):
             pfx, n_clips = (f'{video_tag}_', 2) if exists(video_tag) else ('', 3)
             names = ('blocked_detour_successes.mp4', 'blocked_detour_failures.mp4') if env.block_doorways else ('cross_room_successes.mp4', 'cross_room_failures.mp4')
             for cases, fname in (([r for r in results if r['reached']][:n_clips], names[0]), ([r for r in results if not r['reached']][:n_clips], names[1])):
-                render_episodes(env, actor, device, [(r, r['door']) for r in cases], max_steps, video_dir / f'{pfx}{fname}')
+                render_episodes(env, actor, device, [(r, r['door']) for r in cases], max_steps, video_dir / f'{pfx}{fname}', localizer = localizer)
+            if exists(localizer) and not exists(video_tag):
+                ttl = 'Aliased 5x3 Maze: Vision-Only Closed-Loop Navigation & Localization' if env.aliased_maze else 'Vision-Only Closed-Loop Navigation & Localization'
+                save_vision_only_trajectories_plot(env, results, video_dir / 'vision_only_trajectories.png', ttl)
 
     out = dict(
         **ep_stats(results, max_steps),
@@ -1511,20 +1938,33 @@ def eval_policy(
         falls = 100. * float(np.mean([r['fell'] for r in results])),
         summary = [(r['route'], r['reached'], r['collided'], r['fell']) for r in results],
     )
+    if memless_open:
+        out['memoryless'] = ep_stats(memless_open, max_steps)
+    if blind_open:
+        out['blind'] = ep_stats(blind_open, max_steps)
     if env.block_doorways:
         out['paired'] = eval_paired_doorways(
             env, actor, device, num_pairs = 4 if exists(video_tag) else 8, max_steps = max_steps,
-            video_dir = video_dir, video_tag = video_tag, run_blind_ablation = run_blind_ablation,
+            video_dir = video_dir, video_tag = video_tag, run_blind_ablation = run_blind_ablation, localizer = localizer,
         )
     return out
 
 def print_eval_report(header: str, res: dict, *, blocked: bool, show_routes: bool = True):
     det_s = f' det={res["det"]:.1f}%' if blocked else ''
-    print(f'\n[{header}] reach={res["reach"]:.1f}% ({res["steps"]:.1f}st){det_s} col={res["col"]:.1f}% falls={res["falls"]:.1f}%', flush = True)
+    loc_s = f' | loc={res["loc_cm"]:.1f}cm ({res["loc_yaw"]:.1f}°, conf={res["loc_conf"]:.2f})' if 'loc_cm' in res else ''
+    print(f'\n[{header}] reach={res["reach"]:.1f}% ({res["steps"]:.1f}st){det_s} col={res["col"]:.1f}% falls={res["falls"]:.1f}%{loc_s}', flush = True)
     if show_routes:
         ok_lbl, w = ('ZERO-COL DETOUR OK', 26) if blocked else ('ZERO-COL OK', 22)
         for route, ok, collided, fell in res['summary']:
             print(f'    {route:{w}s}: {ok_lbl if ok else ("COLLIDED" if collided else ("FELL" if fell else "TIMEOUT"))}', flush = True)
+    if 'memoryless' in res:
+        ml = res['memoryless']
+        ml_loc = f' loc={ml["loc_cm"]:.1f}cm ({ml["loc_yaw"]:.1f}°, conf={ml["loc_conf"]:.2f})' if 'loc_cm' in ml else ''
+        print(f'\n[Memoryless Ablation (reset GRU every step)] reach={ml["reach"]:5.1f}% col={ml["col"]:4.1f}%{ml_loc}', flush = True)
+    if 'blind' in res:
+        bl = res['blind']
+        bl_loc = f' loc={bl["loc_cm"]:.1f}cm ({bl["loc_yaw"]:.1f}°, conf={bl["loc_conf"]:.2f})' if 'loc_cm' in bl else ''
+        print(f'\n[Blind-Stereo Ablation (zeroed cameras)] reach={bl["reach"]:5.1f}% col={bl["col"]:4.1f}%{bl_loc}', flush = True)
     if not blocked:
         return
     p = res['paired']
@@ -1625,7 +2065,8 @@ class RolloutState:
         self.bufs = [self._new_buf(i) for i in range(num_envs)]
         self.stay_cnt, self.since_goal, self.seg_left = np.zeros(num_envs, np.int64), np.zeros(num_envs, np.int64), np.zeros(num_envs, np.int64)
         self.seg_act, self.ou_noise = np.zeros((num_envs, DIM_CMD), np.float32), np.zeros((num_envs, DIM_CMD), np.float32)
-        self.use_teacher, self.use_epistemic, self.actor_h = np.ones(num_envs, bool), np.zeros(num_envs, bool), None
+        self.prev_act = np.zeros((num_envs, DIM_CMD), np.float32)
+        self.use_teacher, self.use_epistemic, self.actor_h, self.loc_h = np.ones(num_envs, bool), np.zeros(num_envs, bool), None, None
 
     def _new_buf(self, i: int) -> dict:
         return dict(
@@ -1635,7 +2076,7 @@ class RolloutState:
         )
 
     @torch.no_grad()
-    def _select_actions(self, actor, teacher, noise_std: float, eps_rand: float) -> np.ndarray:
+    def _select_actions(self, actor, teacher, noise_std: float, eps_rand: float, localizer = None) -> np.ndarray:
         goal_n, t_acts, s_acts = norm_xy(cast_tensor(self.ep_goals, device = self.device)), None, None
         if exists(teacher) and self.use_teacher.any():
             src_dm = np.where(self.use_epistemic[:, None], self.seen_blocked, self.door_mask)
@@ -1643,7 +2084,13 @@ class RolloutState:
             t_acts = teacher(cast_tensor(self.obs, device = self.device), goal_n, topo_ids).cpu().numpy()
         if exists(actor) and (not exists(teacher) or (~self.use_teacher).any()):
             stereo_f = stereo_to_float(cast_tensor(self.stereo, dtype = torch.uint8, device = self.device))
-            acts_t, self.actor_h, _ = actor.step_recurrent(cast_tensor(self.obs[:, :DIM_ONBOARD], device = self.device), stereo_f, goal_n, h_prev = self.actor_h)
+            if exists(localizer) and bool(getattr(actor, 'vision_only', False)):
+                prev_a = cast_tensor(self.prev_act, device = self.device)
+                loc_pred, self.loc_h = localizer.step(stereo_f, prev_a, h_prev = self.loc_h)
+                state_in, loc_feat = vision_only_state(loc_pred, prev_a)
+            else:
+                state_in, loc_feat = cast_tensor(self.obs[:, :DIM_ONBOARD], device = self.device), None
+            acts_t, self.actor_h, _ = actor.step_recurrent(state_in, stereo_f, goal_n, h_prev = self.actor_h, loc_feat = loc_feat)
             s_acts = acts_t.cpu().numpy()
         acts = np.where(self.use_teacher[:, None], t_acts, s_acts) if (exists(t_acts) and exists(s_acts)) else default(t_acts, s_acts)
         self.ou_noise = 0.7 * self.ou_noise + self.rng.normal(0., noise_std, acts.shape).astype(np.float32)
@@ -1669,14 +2116,17 @@ class RolloutState:
         self.obs[i], self.pose[i], self.stereo[i], self.ep_goals[i], self.seen_blocked[i], self.door_mask[i] = self.vec_env.call(i, 'reset')
         if exists(self.actor_h):
             self.actor_h[:, i].zero_()
+        if exists(self.loc_h):
+            self.loc_h[:, i].zero_()
+        self.prev_act[i] = 0.
         self.use_teacher[i], self.use_epistemic[i] = bool(self.rng.random() < teacher_beta), bool(self.rng.random() < epistemic_prob)
         self.bufs[i], self.stay_cnt[i], self.since_goal[i], self.seg_left[i], self.ou_noise[i] = self._new_buf(i), 0, 0, 0, 0.
 
     def collect(
         self, actor, buffers: list[ReplayBuffer], *, strict: bool, is_warmup: bool,
-        noise_std: float, eps_rand: float, teacher = None, teacher_beta: float = 0., epistemic_prob: float = 0.,
+        noise_std: float, eps_rand: float, teacher = None, teacher_beta: float = 0., epistemic_prob: float = 0., localizer = None,
     ):
-        for m in (actor, teacher):
+        for m in (actor, teacher, localizer):
             if exists(m):
                 m.eval()
         if teacher_beta >= 1. or teacher_beta <= 0.:
@@ -1692,7 +2142,8 @@ class RolloutState:
                 self.seg_act[expired] = np.where((self.rng.random(n) < 0.10)[:, None], [-1., 0.], cmd)
             self.seg_left -= 1
 
-            acts = self.seg_act.copy() if is_warmup else self._select_actions(actor, teacher, noise_std, eps_rand)
+            acts = self.seg_act.copy() if is_warmup else self._select_actions(actor, teacher, noise_std, eps_rand, localizer = localizer)
+            self.prev_act[:] = acts
             next_o, next_p, next_s, fells, truncs, hits, next_sb = self.vec_env.step(acts, fail_on_collision = strict)
             for i, b in enumerate(self.bufs):
                 for k, v in (('a', acts[i]), ('g', self.ep_goals[i]), ('o', next_o[i]), ('p', next_p[i])):
@@ -1857,32 +2308,319 @@ def teacher_step(teacher: LidarDoorwayTeacher, ema_teacher: EMA, critics: SafeCR
     step_opt(t_opt, loss, teacher.parameters())
     ema_teacher.update()
 
+def _make_ray_weights(device: torch.device) -> Tensor:
+    fwd_w = np.where(np.abs(np.arctan2(np.sin(RAY_ANGLES), np.cos(RAY_ANGLES))) <= math.radians(65.), 3.0, 0.5).astype(np.float32)
+    return repeat(cast_tensor(fwd_w / fwd_w.mean(), device = device), 'r -> (two r)', two = 2)
+
+def _make_aux_lidar_head(dim_in: int, device: torch.device) -> nn.Module:
+    return nn.Sequential(nn.Linear(dim_in, 192), nn.SiLU(), nn.Linear(192, 2 * N_RAYS)).to(device)
+
+def _aux_lidar_loss(aux_head: nn.Module, vis_flat: Tensor, obs_valid: Tensor, ray_w: Tensor) -> Tensor:
+    return (F.smooth_l1_loss(aux_head(vis_flat), augment_critic_obs(obs_valid)[..., DIM_ONBOARD:], reduction = 'none') * ray_w).mean()
+
+def _localizer_payload(localizer: StereoVisualLocalizer, sd: dict | None = None) -> dict:
+    return dict(localizer = default(sd, localizer.state_dict()), localizer_cfg = localizer.to_config())
+
+def _pose_errors(pred: LocalizerPred, pose_true: Tensor, *, reshape_b: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    scale = pose_true.new_tensor(POS_SCALE)
+    xy, cs, std_xy = pred.xy, pred.cs, pred.std_xy
+    if exists(reshape_b):
+        xy, cs, std_xy = (rearrange(t, '(b t) d -> b t d', b = reshape_b) for t in (xy, cs, std_xy))
+    xy_w = xy * scale
+    pos_err = (xy_w - pose_true[..., :2]).norm(dim = -1).cpu().numpy()
+    yaw_err = torch.acos(reduce(cs * pose_true[..., 2:4], '... d -> ...', 'sum').clamp(-1., 1.)).cpu().numpy() * (180. / math.pi)
+    std_norm = std_xy.norm(dim = -1).cpu().numpy()
+    return xy_w.cpu().numpy(), pos_err, yaw_err, std_norm
+
+@torch.no_grad()
+def _run_localizer_seq(ema_localizer: EMA, stereo_valid: Tensor, act_seq: Tensor, valid_step: Tensor, *, noise_std: float = 0.015) -> tuple[Tensor, Tensor, Tensor]:
+    prev_act = shift_right(act_seq, 1, dim = 1) * rearrange(valid_step, 'b t -> b t 1').to(act_seq.dtype)
+    noisy = (stereo_valid + torch.randn_like(stereo_valid) * noise_std).clamp(-1., 1.) if noise_std > 0. else stereo_valid
+    with temp_eval(ema_localizer.ema_model):
+        _, loc_rec = ema_localizer.ema_model.forward_sequence(noisy, prev_act, valid_step)
+    state_seq, feat_seq = vision_only_state(loc_rec, prev_act)
+    return state_seq * rearrange(valid_step, 'b t -> b t 1').to(state_seq.dtype), feat_seq, prev_act
+
+def _next_maze_waypoints(env: MicroDuckApartmentEnv, cur_r: str, prev_r: str | None, rng: np.random.Generator):
+    nbs = list(env.layout.adj[cur_r])
+    fwd = [n for n in nbs if n != prev_r]
+    pool = fwd if (fwd and rng.random() < 0.88) else nbs
+    nxt = pool[int(rng.integers(0, len(pool)))]
+    c_cur, c_nxt = room_center(env.layout.rooms[cur_r]), room_center(env.layout.rooms[nxt])
+    return nxt, (0.5 * (c_cur + c_nxt), c_nxt + rng.uniform(-0.08, 0.08, size = 2).astype(np.float32))
+
+def _step_kinematic(xy: np.ndarray, yaw: float, act: np.ndarray, packed: tuple, rng: np.random.Generator) -> tuple[float, bool]:
+    vx, w = 0.5 * (float(act[0]) + 1.) * VX_MAX, float(act[1]) * W_MAX
+    dxb, dyb = WALKER_VX_RATIO * vx + float(rng.normal(0., 0.015)), float(rng.normal(0., 0.014))
+    dyaw = WALKER_W_RATIO * w + float(rng.normal(0., 0.09))
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    nx, ny = xy[0] + cy * dxb - sy * dyb, xy[1] + sy * dxb + cy * dyb
+    ok = float(obstacle_clearance(np.array([[nx, ny]], np.float32), packed)[0]) >= ROBOT_RADIUS + 0.03 and abs(nx) < HALF_W - 0.08 and abs(ny) < HALF_H - 0.08
+    if ok:
+        xy[0], xy[1] = nx, ny
+    return (yaw + dyaw + math.pi) % (2. * math.pi) - math.pi, not ok
+
+def _localizer_data_worker(args: tuple):
+    wid, ckpt_str, layout_seed, layout_path, n_rand, n_traj, seq_len, seed_base, block_doorways, door_block_prob, aliased_maze, out_npz = args
+    torch.set_num_threads(1)
+    if wid > 0:
+        time.sleep(0.45 * wid)
+    env = MicroDuckApartmentEnv(
+        LearnedCommandWalker(Path(ckpt_str)), layout_seed, layout_path, seq_len + 4, seed_base + wid,
+        block_doorways = block_doorways, door_block_prob = min(0.65, door_block_prob) if block_doorways else 0., render_stereo = True, aliased_maze = aliased_maze,
+    )
+    rng = np.random.default_rng(seed_base + wid * 997)
+
+    r_s, r_p = np.zeros((n_rand, *VISION_SHAPE), np.uint8), np.zeros((n_rand, DIM_POSE), np.float32)
+    for i in range(n_rand):
+        if i == 0 or (not aliased_maze and divisible_by(i, 64)):
+            env.load_layout(clutter_seed = int(rng.integers(0, 2_000_000)))
+        xy = env.layout.free_points[int(rng.integers(0, len(env.layout.free_points)))]
+        x, y, yaw = float(xy[0]) + float(rng.uniform(-0.02, 0.02)), float(xy[1]) + float(rng.uniform(-0.02, 0.02)), float(rng.uniform(-math.pi, math.pi))
+        r_s[i], r_p[i] = env.render_stereo_at(x, y, yaw), [x, y, math.cos(yaw), math.sin(yaw)]
+
+    t_s = np.zeros((n_traj, seq_len, *VISION_SHAPE), np.uint8)
+    t_p, t_a, t_c = np.zeros((n_traj, seq_len, DIM_POSE), np.float32), np.zeros((n_traj, seq_len, DIM_CMD), np.float32), np.zeros((n_traj,), np.int64)
+    cseed = int(rng.integers(0, 2_000_000))
+    for i in range(n_traj):
+        if i == 0 or (not aliased_maze and divisible_by(i, 4)):
+            cseed = int(rng.integers(0, 2_000_000))
+            env.load_layout(clutter_seed = cseed)
+        t_c[i] = cseed
+        xy = env.layout.free_points[int(rng.integers(0, len(env.layout.free_points)))].astype(np.float64)
+        yaw, guided = float(rng.uniform(-math.pi, math.pi)), aliased_maze and (rng.random() < 0.85)
+        cur_r, prev_r, wps, seg_left, act = env.room_of(float(xy[0]), float(xy[1])), None, deque(), 0, np.zeros(DIM_CMD, np.float32)
+
+        for t in range(seq_len):
+            t_s[i, t], t_p[i, t], t_a[i, t] = env.render_stereo_at(float(xy[0]), float(xy[1]), yaw), [xy[0], xy[1], math.cos(yaw), math.sin(yaw)], (act if t > 0 else 0.)
+            if guided:
+                while wps and float(np.linalg.norm(wps[0] - xy)) < 0.14:
+                    wps.popleft()
+                if not wps:
+                    nxt, pts_w = _next_maze_waypoints(env, cur_r, prev_r, rng)
+                    wps.extend(pts_w)
+                    prev_r, cur_r = cur_r, nxt
+                ang = (math.atan2(float(wps[0][1] - xy[1]), float(wps[0][0] - xy[0])) - yaw + math.pi) % (2. * math.pi) - math.pi
+                act = np.array([clamp(1. - 1.35 * abs(ang) / math.pi + float(rng.normal(0., 0.10)), -0.35, 1.), clamp(ang / (WALKER_W_RATIO * W_MAX) + float(rng.normal(0., 0.12)), -1., 1.)], np.float32)
+            else:
+                if seg_left <= 0:
+                    seg_left = int(rng.integers(5, 13))
+                    act = np.array([-0.8, rng.uniform(-1., 1.)] if rng.random() < 0.08 else [rng.uniform(0.15, 1.), rng.uniform(-0.75, 0.75)], np.float32)
+                seg_left -= 1
+            yaw, blocked = _step_kinematic(xy, yaw, act, env.layout.packed, rng)
+            if blocked:
+                act, seg_left = np.array([-0.5, float(rng.choice((-0.9, 0.9)))], np.float32), int(rng.integers(2, 5))
+
+    env.close()
+    res = (r_s, r_p, t_s, t_p, t_a, t_c)
+    if exists(out_npz):
+        np.savez(out_npz, r_s = r_s, r_p = r_p, t_s = t_s, t_p = t_p, t_a = t_a, t_c = t_c)
+        return out_npz
+    return res
+
+def collect_localizer_dataset(
+    ctx: RunCtx, *, num_workers: int = 4, rand_per_worker: int | None = None, traj_per_worker: int | None = None, seq_len: int | None = None,
+):
+    seq_len = default(seq_len, 56 if ctx.aliased_maze else 28)
+    rand_per_worker = default(rand_per_worker, 3600 if ctx.aliased_maze else 4800)
+    traj_per_worker = default(traj_per_worker, 300 if ctx.aliased_maze else 360)
+    mp_ctx = mp.get_context('spawn')
+    keys = ('r_s', 'r_p', 't_s', 't_p', 't_a', 't_c')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tr_args = [
+            (i, str(ctx.walker_ckpt), ctx.layout_seed, ctx.layout_path, rand_per_worker, traj_per_worker, seq_len, 10_000 + ctx.seed * 100, ctx.block_doorways, ctx.door_block_prob, ctx.aliased_maze, str(Path(tmp_dir) / f'part_{i}.npz'))
+            for i in range(num_workers)
+        ]
+        with mp_ctx.Pool(num_workers) as pool:
+            paths = pool.map(_localizer_data_worker, tr_args)
+        parts = [dict(np.load(p)) for p in paths]
+        train_data = tuple(np.concatenate([p[k] for p in parts], axis = 0) for k in keys)
+    n_val_traj = 64 if ctx.aliased_maze else 48
+    val_data = _localizer_data_worker((0, str(ctx.walker_ckpt), ctx.layout_seed, ctx.layout_path, 600, n_val_traj, seq_len, 999_000 + ctx.seed * 100, ctx.block_doorways, ctx.door_block_prob, ctx.aliased_maze, None))
+    return train_data, val_data
+
+@torch.no_grad()
+def eval_localizer(localizer: StereoVisualLocalizer, val_data: tuple, device: torch.device) -> dict:
+    va_rs, va_rp, va_ts, va_tp, va_ta, va_tc = val_data
+    with temp_eval(localizer):
+        fp_r = localizer.localize_frame(stereo_to_float(cast_tensor(va_rs, dtype = torch.uint8, device = device)))
+        _, r_pe, r_ye, r_sd = _pose_errors(fp_r, cast_tensor(va_rp, device = device))
+
+        b, t = va_ts.shape[:2]
+        valid = torch.ones((b, t), dtype = torch.bool, device = device)
+        st_valid = stereo_to_float(rearrange(cast_tensor(va_ts, dtype = torch.uint8, device = device), 'b t v c h w -> (b t) v c h w'))
+        fp_v, rp_s = localizer.forward_sequence(st_valid, cast_tensor(va_ta, device = device), valid)
+        tp_t = cast_tensor(va_tp, device = device)
+        _, f_pe, _, f_sd = _pose_errors(fp_v, tp_t, reshape_b = b)
+        rec_xy, rec_pe, rec_ye, rec_sd = _pose_errors(rp_s, tp_t)
+        f_conf = rearrange(fp_v.conf_xy, '(b t) 1 -> b t', b = b).cpu().numpy()
+        r_conf = rp_s.conf_xy.squeeze(-1).cpu().numpy()
+        r_gprob = rp_s.grid_logits.softmax(dim = -1).cpu().numpy()
+
+    late_s = slice(max(4, t - 12), t)
+    return dict(
+        rand_pos_med = float(np.median(r_pe)) * 100., rand_pos_mean = float(r_pe.mean()) * 100.,
+        rand_sub20 = float((r_pe < GOAL_RADIUS).mean()) * 100., rand_yaw_med = float(np.median(r_ye)), rand_corr = safe_corr(r_pe, r_sd),
+        rand_conf = float(np.median(fp_r.conf_xy.cpu().numpy())),
+        rec_pos_med = float(np.median(rec_pe[:, 4:])) * 100., rec_pos_mean = float(rec_pe[:, 4:].mean()) * 100.,
+        rec_sub20 = float((rec_pe[:, 4:] < GOAL_RADIUS).mean()) * 100., rec_yaw_med = float(np.median(rec_ye[:, 4:])), rec_corr = safe_corr(rec_pe, rec_sd),
+        t0_rec_pos_med = float(np.median(rec_pe[:, 0])) * 100., t0_rec_conf = float(np.median(r_conf[:, 0])),
+        late_rec_pos_med = float(np.median(rec_pe[:, late_s])) * 100., late_rec_sub20 = float((rec_pe[:, late_s] < GOAL_RADIUS).mean()) * 100.,
+        late_rec_yaw_med = float(np.median(rec_ye[:, late_s])), late_rec_conf = float(np.median(r_conf[:, late_s])),
+        true_trajs = va_tp[..., :2], pred_trajs = rec_xy, pred_stds = rp_s.std_xy.cpu().numpy(), traj_cseeds = va_tc,
+        frame_errs = f_pe, frame_stds = f_sd, frame_confs = f_conf, rec_errs = rec_pe, rec_stds = rec_sd, rec_confs = r_conf, rec_grid_probs = r_gprob,
+    )
+
+def train_visual_localizer(ctx: RunCtx, iters: int, localizer_ckpt: str | None) -> StereoVisualLocalizer:
+    """Separate Phase L: train stereo-vision -> 2D pose + heading + calibrated confidence localizer."""
+    if exists(localizer_ckpt):
+        lsaved = torch.load(localizer_ckpt, map_location = ctx.dev, weights_only = False)
+        loc = StereoVisualLocalizer.from_checkpoint(lsaved, ctx.dev)
+        print(f'[Phase L: Visual Localizer] Loaded cached localizer from {localizer_ckpt}', flush = True)
+        return loc
+
+    t0 = time.perf_counter()
+    env_tag = '5x3 aliased identical-room maze' if ctx.aliased_maze else f'apartment (block_doorways={ctx.block_doorways})'
+    print(f'[Phase L: Stereo Visual Localizer] Collecting dense poses & trajectories on {env_tag}...', flush = True)
+    train_data, val_data = collect_localizer_dataset(ctx)
+    r_s, r_p, t_s, t_p, t_a, _ = train_data
+    n_total = len(r_s) + t_s.shape[0] * t_s.shape[1]
+    print(f'[Phase L] Rendered {len(r_s)} poses + {t_s.shape[0]}x{t_s.shape[1]} trajectories ({n_total} stereo pairs) in {time.perf_counter() - t0:.1f}s', flush = True)
+
+    loc = StereoVisualLocalizer().to(ctx.dev)
+    ema_loc = make_ema(loc, 0.99, ctx.dev)
+    opt = AdamW(loc.parameters(), lr = 1.2e-3, weight_decay = 1e-4)
+    sched = CosineAnnealingLR(opt, T_max = max(1, iters), eta_min = 1e-4)
+    seq_win = min(48, t_s.shape[1]) if ctx.aliased_maze else min(24, t_s.shape[1])
+    occ_prob = 0.08 if ctx.aliased_maze else 0.14
+    eval_every = max(1, min(400, iters // 4))
+    best_err, best_sd = 1e9, None
+
+    with tqdm(range(1, iters + 1), desc = '[Phase L Localizer]', unit = 'st') as pbar:
+        for step in pbar:
+            loc.train()
+            idx_r = ctx.rng.integers(0, len(r_s), size = 128)
+            sr = stereo_to_float(cast_tensor(r_s[idx_r], dtype = torch.uint8, device = ctx.dev), augment = True, noise_std = 0.02)
+            pr_t = cast_tensor(r_p[idx_r], device = ctx.dev)
+            loss_r, _ = loc.loss(loc.localize_frame(sr), pr_t)
+
+            idx_t = ctx.rng.integers(0, len(t_s), size = 16)
+            t0_off = int(ctx.rng.integers(0, t_s.shape[1] - seq_win + 1))
+            s_seq = t_s[idx_t, t0_off:t0_off + seq_win]
+            p_seq = cast_tensor(t_p[idx_t, t0_off:t0_off + seq_win], device = ctx.dev)
+            a_seq = cast_tensor(t_a[idx_t, t0_off:t0_off + seq_win].copy(), device = ctx.dev)
+            if t0_off > 0:
+                a_seq[:, 0].zero_()
+            valid = torch.ones((16, seq_win), dtype = torch.bool, device = ctx.dev)
+            st_flat = stereo_to_float(rearrange(cast_tensor(s_seq, dtype = torch.uint8, device = ctx.dev), 'b t v c h w -> (b t) v c h w'), augment = True, noise_std = 0.025)
+            # Occasional frame jitter/occlusion simulates clutter blocking view so GRU learns robust filtering & confidence
+            occ = torch.rand((st_flat.shape[0], 1, 1, 1, 1), device = ctx.dev) < occ_prob
+            st_flat = torch.where(occ, (st_flat * 0.20 + torch.randn_like(st_flat) * 0.30).clamp(-1., 1.), st_flat)
+
+            fp_v, rp_s = loc.forward_sequence(st_flat, a_seq, valid)
+            loss_rec, st_rec = loc.loss(rp_s, p_seq, valid)
+            loss_fseq, _ = loc.loss(fp_v, p_seq[valid])
+            loss = loss_r + loss_rec + 0.5 * loss_fseq
+            step_opt(opt, loss, loc.parameters())
+            sched.step()
+            ema_loc.update()
+
+            pbar.set_postfix(loss = f'{loss.item():.2f}', cm = f'{st_rec["pos_cm"]:.1f}')
+            if divisible_by(step, eval_every) or step == iters:
+                ev = eval_localizer(ema_loc.ema_model, val_data, ctx.dev)
+                if ctx.aliased_maze:
+                    tqdm.write(
+                        f'  [Phase L Maze] st {step:4d}/{iters} | frame={ev["rand_pos_med"]:5.1f}cm (c={ev["rand_conf"]:.2f}, r={ev["rand_corr"]:.2f}) '
+                        f'| recur t0={ev["t0_rec_pos_med"]:5.1f}cm (c={ev["t0_rec_conf"]:.2f}) -> late={ev["late_rec_pos_med"]:4.1f}cm ({ev["late_rec_yaw_med"]:4.1f}°, <20cm={ev["late_rec_sub20"]:4.1f}%, c={ev["late_rec_conf"]:.2f}, r={ev["rec_corr"]:.2f}) | {ctx.elapsed:5.1f}s'
+                    )
+                else:
+                    tqdm.write(
+                        f'  [Phase L] st {step:4d}/{iters} | frame={ev["rand_pos_med"]:4.1f}cm ({ev["rand_yaw_med"]:4.1f}°, <20cm={ev["rand_sub20"]:4.1f}%, r={ev["rand_corr"]:.2f}) '
+                        f'| recur={ev["rec_pos_med"]:4.1f}cm ({ev["rec_yaw_med"]:4.1f}°, <20cm={ev["rec_sub20"]:4.1f}%, r={ev["rec_corr"]:.2f}) | {ctx.elapsed:5.1f}s'
+                    )
+                score_err = ev['late_rec_pos_med'] if ctx.aliased_maze else ev['rec_pos_med']
+                if score_err < best_err:
+                    best_err, best_sd = score_err, copy.deepcopy(ema_loc.ema_model.state_dict())
+
+    loc.load_state_dict(default(best_sd, ema_loc.ema_model.state_dict()))
+    ev_final = eval_localizer(loc, val_data, ctx.dev)
+    torch.save(
+        dict(**_localizer_payload(loc), layout_seed = ctx.layout_seed, layout_path = ctx.layout_path, block_doorways = ctx.block_doorways, aliased_maze = ctx.aliased_maze),
+        ctx.out_dir / 'visual_localizer.pt',
+    )
+    if ctx.render_video:
+        lay_fn = lambda cs: resolve_layout(ctx.layout_seed, ctx.layout_path, clutter_seed = cs, aliased_maze = ctx.aliased_maze, block_doorways = ctx.block_doorways, door_block_prob = 0.)
+        hdr = (
+            f'Aliased 5x3 Maze Localizer (t=0: {ev_final["t0_rec_pos_med"]:.1f}cm -> late: {ev_final["late_rec_pos_med"]:.1f}cm, frame={ev_final["rand_pos_med"]:.1f}cm)'
+            if ctx.aliased_maze else f'Stereo Visual Localizer (med={ev_final["rec_pos_med"]:.1f}cm, {ev_final["rec_yaw_med"]:.1f}°)'
+        )
+        save_localizer_eval_plot(
+            lay_fn, ev_final['true_trajs'], ev_final['pred_trajs'], ev_final['pred_stds'], ev_final['traj_cseeds'],
+            ev_final['frame_errs'], ev_final['frame_stds'], ev_final['rec_errs'], ev_final['rec_stds'],
+            ctx.out_dir / 'localizer_eval.png', hdr,
+        )
+        if ctx.aliased_maze:
+            save_maze_memory_plot(lay_fn(0), ev_final, ctx.out_dir / 'aliased_maze_memory_eval.png', f'Negative Control — {hdr}')
+    return loc
+
+def localizer_online_step(localizer: StereoVisualLocalizer, ema_localizer: EMA, loc_opt, buffers: list[ReplayBuffer], device: torch.device, *, max_win: int = 64) -> float:
+    """Gentle online adaptation of StereoVisualLocalizer on real closed-loop walking trajectories."""
+    ready = [(k, b) for k, b in enumerate(buffers) if b.num_episodes >= 2]
+    if not ready or sum(b.num_episodes for _, b in ready) < 16:
+        return 0.
+    per_buf = max(2, 8 // len(ready))
+    data = fetch_multi([(k, b, min(per_buf, b.num_episodes)) for k, b in ready], ('stereo', 'action'), device)
+    lens = data['lens']
+    t_len = int(lens.max().item())
+    t0 = 0 if (t_len <= max_win or float(torch.rand(()).item()) < 0.5) else int(torch.randint(0, t_len - max_win + 1, ()).item())
+    t1 = min(t_len, t0 + max_win)
+    valid_step = lens_to_mask((lens - t0).clamp(min = 0, max = t1 - t0), max_len = t1 - t0)
+    if int(valid_step.sum().item()) < 4:
+        return 0.
+
+    obs_seq, act_seq = data['obs'][:, t0:t1], data['action'][:, t0:t1]
+    prev_act = shift_right(act_seq, 1, dim = 1) * rearrange(valid_step, 'b t -> b t 1').to(act_seq.dtype)
+    stereo_valid = stereo_to_float(data['stereo'][:, t0:t1][valid_step.cpu()].to(device), augment = True, noise_std = 0.015)
+    pose_seq = pose_from_obs(obs_seq)
+
+    localizer.train()
+    fp_v, rp_s = localizer.forward_sequence(stereo_valid, prev_act, valid_step)
+    loss_rec, st = localizer.loss(rp_s, pose_seq, valid_step)
+    loss_fr, _ = localizer.loss(fp_v, pose_seq[valid_step])
+    step_opt(loc_opt, loss_rec + 0.5 * loss_fr, localizer.parameters())
+    ema_localizer.update()
+    return st['pos_cm']
+
 def stage2b_vision_step(
     actor: StereoVisionApartmentActor, ema_actor: EMA, aux_lidar_head: nn.Module, ray_w: Tensor,
     teacher: LidarDoorwayTeacher, critics: SafeCRLCritics, s_opt, s_params, buffers: list[ReplayBuffer],
-    *, belief_w: float = 0.50, lidar_w: float = 1.5,
+    *, belief_w: float = 0.50, lidar_w: float = 1.5, ema_localizer: EMA | None = None,
 ) -> tuple[float, float, float]:
     dev = critics.device
     ready_blk = [(k, b) for k, b in enumerate(buffers[1:], start = 1) if b.num_episodes >= 2]
     if buffers[0].num_episodes < 2 or not ready_blk:
         return 0., 0., 0.
 
-    # balanced 50/50 OPEN vs BLOCKED minibatch
-    data = fetch_multi([(0, buffers[0], min(len(ready_blk), buffers[0].num_episodes)), *((k, b, 1) for k, b in ready_blk)], ('stereo', 'seen_blocked'), dev)
+    is_vo = actor.vision_only and exists(ema_localizer)
+    extra_keys = ('stereo', 'seen_blocked', 'action') if is_vo else ('stereo', 'seen_blocked')
+    data = fetch_multi([(0, buffers[0], min(len(ready_blk), buffers[0].num_episodes)), *((k, b, 1) for k, b in ready_blk)], extra_keys, dev)
     lens = data['lens']
     t_len = int(lens.max().item())
     obs_seq, seen_seq = data['obs'][:, :t_len], data['seen_blocked'][:, :t_len]
-    valid_step = rearrange(torch.arange(t_len, device = dev), 't -> 1 t') < rearrange(lens, 'b -> b 1')
+    valid_step = lens_to_mask(lens, max_len = t_len)
 
     stereo_valid = stereo_to_float(data['stereo'][:, :t_len][valid_step.cpu()].to(dev), augment = True)
-    pose_seq = obs_seq[:, :, :DIM_POSE] * rearrange(valid_step, 'b t -> b t 1').to(obs_seq.dtype)
-    vis_flat, vis_seq, mem_seq, topo_logits = actor.encode_sequence(pose_seq, stereo_valid, valid_step)
+    if is_vo:
+        ctx_seq, loc_feat_seq, _ = _run_localizer_seq(ema_localizer, stereo_valid, data['action'][:, :t_len], valid_step)
+    else:
+        ctx_seq, loc_feat_seq = obs_seq[:, :, :DIM_POSE] * rearrange(valid_step, 'b t -> b t 1').to(obs_seq.dtype), None
+    vis_flat, vis_seq, mem_seq, topo_logits = actor.encode_sequence(ctx_seq, stereo_valid, valid_step)
 
-    # 1) simplex belief loss (1.6x OPEN weight curbs false positives) + 2) training-only forward-weighted lidar/proximity loss
+    # 1) simplex belief loss (1.6x OPEN weight curbs false positives) + 2) training-only forward-weighted lidar loss
     cls_w = torch.tensor([1.6, *([1.0] * actor.num_doors)], device = dev)
     ce = F.cross_entropy(rearrange(topo_logits, 'b t c -> (b t) c'), seen_to_topo_id(seen_seq).reshape(-1), weight = cls_w, reduction = 'none')
-    belief_loss = (rearrange(ce, '(b t) -> b t', b = obs_seq.shape[0]) * valid_step.float()).sum() / valid_step.float().sum().clamp(min = 1.)
-    lidar_loss = (F.smooth_l1_loss(aux_lidar_head(vis_flat), augment_critic_obs(obs_seq[valid_step])[..., DIM_ONBOARD:], reduction = 'none') * ray_w).mean()
+    belief_loss = masked_mean(rearrange(ce, '(b t) -> b t', b = obs_seq.shape[0]), valid_step)
+    lidar_loss = _aux_lidar_loss(aux_lidar_head, vis_flat, obs_seq[valid_step], ray_w)
 
     # 3) epistemic teacher distillation + survival barrier
     b_idx, t_idx, goal, valid = sample_goal_batch(data['pos'], data['cmd_goal'], lens, data['safe_max'], 32, critics.gamma, fut_p = 0.25, cmd_p = 0.72, rand_p = 0.94)
@@ -1894,7 +2632,9 @@ def stage2b_vision_step(
     obs_v, seen_v, vis_v, mem_v, probs_v = (gather_valid(x, b_idx, t_idx, valid) for x in (obs_seq, seen_seq, vis_seq, mem_seq, topo_logits.softmax(dim = -1)))
     goal_v, topo_v = rearrange(norm_xy(goal), 'b q d -> (b q) d')[valid], seen_to_topo_id(seen_v)
     cond_probs = torch.where(torch.rand((probs_v.shape[0], 1), device = dev) < 0.50, F.one_hot(topo_v, actor.num_topos).to(probs_v.dtype), probs_v.detach())
-    pred_act = actor.act_from_features(obs_v[:, :DIM_ONBOARD], vis_v, goal_v, mem_v, cond_probs)
+    state_v = gather_valid(ctx_seq, b_idx, t_idx, valid) if is_vo else obs_v[:, :DIM_ONBOARD]
+    loc_feat_v = gather_valid(loc_feat_seq, b_idx, t_idx, valid) if is_vo else None
+    pred_act = actor.act_from_features(state_v, vis_v, goal_v, mem_v, cond_probs, loc_feat_v)
     with torch.no_grad():
         target_act = teacher(obs_v, goal_v, topo_v)
     act_mse = F.mse_loss(pred_act, target_act)
@@ -1913,11 +2653,44 @@ def actor_step(actor, ema_actor: EMA, critics: SafeCRLCritics, a_opt, buffer: Re
     step_opt(a_opt, critics.awr_loss(actor(obs_v[:, :DIM_ONBOARD], stereo_v, goal_v), obs_v, goal_v), actor.parameters())
     ema_actor.update()
 
+def actor_step_vision_only(
+    actor: StereoVisionApartmentActor, ema_actor: EMA, aux_lidar_head: nn.Module, ray_w: Tensor,
+    ema_localizer: EMA, critics: SafeCRLCritics, a_opt, a_params, buffer: ReplayBuffer, *, lidar_w: float = 1.0,
+):
+    dev = critics.device
+    batch, obs_b, pos, _, lens, safe_max = fetch_episodes(buffer, min(8, buffer.num_episodes), ('stereo', 'cmd_goal', 'action'), dev)
+    t_len = int(lens.max().item())
+    obs_seq = obs_b[:, :t_len]
+    valid_step = lens_to_mask(lens, max_len = t_len)
+
+    stereo_valid = stereo_to_float(batch.stereo[:, :t_len][valid_step.cpu()].to(dev), augment = True)
+    state_seq, loc_feat_seq, _ = _run_localizer_seq(ema_localizer, stereo_valid, batch.action[:, :t_len].to(dev), valid_step)
+    vis_flat, vis_seq, mem_seq, _ = actor.encode_sequence(state_seq, stereo_valid, valid_step)
+    lidar_loss = _aux_lidar_loss(aux_lidar_head, vis_flat, obs_seq[valid_step], ray_w)
+
+    b_idx, t_idx, goal, valid = sample_goal_batch(pos, batch.cmd_goal[:, :-1].to(dev), lens, safe_max, 24, critics.gamma, fut_p = 0.30, cmd_p = 0.65, rand_p = 0.95)
+    if int(valid.sum()) < 4:
+        step_opt(a_opt, lidar_w * lidar_loss, a_params)
+        ema_actor.update()
+        return
+
+    obs_v, state_v, vis_v, mem_v, loc_feat_v = (gather_valid(x, b_idx, t_idx, valid) for x in (obs_seq, state_seq, vis_seq, mem_seq, loc_feat_seq))
+    goal_v = rearrange(norm_xy(goal), 'b q d -> (b q) d')[valid]
+    pred_act = actor.act_from_features(state_v, vis_v, goal_v, mem_v, loc_feat = loc_feat_v)
+    step_opt(a_opt, critics.awr_loss(pred_act, obs_v, goal_v) + lidar_w * lidar_loss, a_params)
+    ema_actor.update()
+
 # pipelines
 
-def eval_and_report(env: MicroDuckApartmentEnv, actor, dev: torch.device, header: str, video_dir: Path | None, *, blocked: bool, show_routes: bool = True) -> dict:
+def eval_and_report(
+    env: MicroDuckApartmentEnv, actor, dev: torch.device, header: str, video_dir: Path | None,
+    *, blocked: bool, show_routes: bool = True, localizer: StereoVisualLocalizer | None = None,
+) -> dict:
     try:
-        final = eval_policy(env, actor, dev, num_routes = 16 if blocked else 18, max_steps = 200 if blocked else 140, video_dir = video_dir, run_blind_ablation = blocked)
+        final = eval_policy(
+            env, actor, dev, num_routes = 16 if blocked else 18, max_steps = 200 if (blocked or env.aliased_maze) else 140,
+            video_dir = video_dir, run_blind_ablation = blocked or exists(localizer), localizer = localizer,
+        )
     finally:
         env.close()
     print_eval_report(header, final, blocked = blocked, show_routes = show_routes)
@@ -1930,8 +2703,9 @@ def blocked_score(ev: dict, fp_weight: float = 0.) -> float:
 def fmt_ab(ev: dict, show_det: bool = False) -> str:
     o, b = ev['paired']['open'], ev['paired']['blk']
     det, ofp, bdet = (f', det={ev["det"]:.1f}%', f',fp={o["det"]:3.0f}%', f',det={b["det"]:3.0f}%') if show_det else ('', '', '')
+    loc_s = f' loc={ev["loc_cm"]:.1f}cm' if 'loc_cm' in ev else ''
     return (
-        f'detour={ev["reach"]:5.1f}% ({ev["steps"]:4.1f}st{det}) col={ev["col"]:4.1f}% '
+        f'detour={ev["reach"]:5.1f}% ({ev["steps"]:4.1f}st{det}) col={ev["col"]:4.1f}%{loc_s} '
         f'| A/B open={o["reach"]:5.1f}%({o["steps"]:4.1f}st{ofp}) blk={b["reach"]:5.1f}%({b["steps"]:4.1f}st{bdet})'
     )
 
@@ -1945,6 +2719,8 @@ class RunCtx:
     layout_path: str | None = None
     block_doorways: bool = False
     door_block_prob: float = 0.8
+    vision_only: bool = False
+    aliased_maze: bool = False
     distance_type: str = 'hyperbolic'
     hyperbolic_curvature: float = 0.5
     wm_horizon: int = 4
@@ -1962,11 +2738,11 @@ class RunCtx:
         return time.perf_counter() - self.t_start
 
     def env(self, horizon: int, seed_off: int = 9000, **kw) -> MicroDuckApartmentEnv:
-        kw = dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, **kw)
+        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze), **kw}
         return MicroDuckApartmentEnv(LearnedCommandWalker(self.walker_ckpt), self.layout_seed, self.layout_path, horizon, self.seed + seed_off, **kw)
 
     def vec_env(self, num_envs: int, horizon: int, seed_off: int = 1000, **kw) -> SubprocVecEnv:
-        kw = dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, **kw)
+        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze), **kw}
         return SubprocVecEnv(self.walker_ckpt, self.layout_seed, self.layout_path, num_envs, horizon, self.seed + seed_off, **kw)
 
     def critics(self, num_topos: int, dim_state: int, dim_goal: int, gamma: float, t_max: int) -> SafeCRLCritics:
@@ -1976,11 +2752,14 @@ class RunCtx:
         )
 
     def save_actor(self, actor_sd: dict, **extra):
-        payload = dict(
-            actor = actor_sd, walker_ckpt = str(self.walker_ckpt), layout_seed = self.layout_seed, layout_path = self.layout_path,
-            trainer = f'latent_crl_{self.distance_type}', hyperbolic_curvature = self.hyperbolic_curvature,
-            vision_shape = VISION_SHAPE, vision_views = VISION_VIEWS, **extra,
-        )
+        payload = {
+            **dict(
+                actor = actor_sd, walker_ckpt = str(self.walker_ckpt), layout_seed = self.layout_seed, layout_path = self.layout_path,
+                trainer = f'latent_crl_{self.distance_type}', hyperbolic_curvature = self.hyperbolic_curvature,
+                vision_shape = VISION_SHAPE, vision_views = VISION_VIEWS, vision_only = self.vision_only, aliased_maze = self.aliased_maze,
+            ),
+            **extra,
+        }
         torch.save(payload, self.out_dir / 'microduck_apartment.pt')
 
 def train_crl(
@@ -1988,9 +2767,11 @@ def train_crl(
     *, iters: int, warmup: int, strict_at: int, eval_every: int, horizon: int, eval_horizon: int, warmup_steps: int,
     noise: tuple[float, float, float], eps: tuple[float, float], update_fn, eval_fn, desc: str,
     num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True,
+    extra_params: list | None = None, localizer_fn = None, on_best_fn = None,
 ):
     ema_policy = make_ema(policy, 0.99, ctx.dev)
-    p_opt = AdamW(policy.parameters(), lr = 3e-4, weight_decay = 1e-4)
+    p_params = [p for p in (*policy.parameters(), *(extra_params or ())) if p.requires_grad]
+    p_opt = AdamW(p_params, lr = 3e-4, weight_decay = 1e-4)
     p_sched = CosineAnnealingLR(p_opt, T_max = max(1, iters - warmup), eta_min = 6e-5)
     vec_env, eval_env = ctx.vec_env(10, horizon, render_stereo = store_stereo), ctx.env(eval_horizon, render_stereo = store_stereo)
     rollouts = RolloutState(vec_env, 10, horizon, ctx.rng, ctx.dev, num_doors = num_doors, collect_steps = collect_steps, store_stereo = store_stereo)
@@ -2004,6 +2785,7 @@ def train_crl(
                     None if is_teacher else policy, buffers, strict = strict, is_warmup = it <= warmup,
                     noise_std = lerp(noise[1] if strict else noise[0], noise[2], prog), eps_rand = 0.02 if strict else lerp(eps[0], eps[1], prog),
                     teacher = policy if is_teacher else None, teacher_beta = float(is_teacher), epistemic_prob = 0.5 * is_teacher,
+                    localizer = localizer_fn() if exists(localizer_fn) else None,
                 )
                 total_eps = sum(b.num_episodes for b in buffers)
                 if it < warmup or total_eps < 20 or (is_teacher and any(b.num_episodes < 4 for b in buffers)):
@@ -2032,7 +2814,8 @@ def train_crl(
                     if score >= best_score:
                         best_score, best_sd = score, copy.deepcopy(ema_policy.ema_model.state_dict())
                         if not is_teacher:
-                            ctx.save_actor(best_sd)
+                            extra = on_best_fn() if exists(on_best_fn) else {}
+                            ctx.save_actor(best_sd, **extra)
                     if stop:
                         break
     finally:
@@ -2092,49 +2875,67 @@ def train_stage2a_teacher(ctx: RunCtx, num_doors: int, iters: int, teacher_ckpt:
     torch.save(saved, ctx.out_dir / 's2a_teacher.pt')
     return teacher.eval().requires_grad_(False), critics
 
-def train_stage2b_vision(ctx: RunCtx, num_doors: int, teacher: LidarDoorwayTeacher, critics: SafeCRLCritics, iters: int) -> dict:
+def train_stage2b_vision(
+    ctx: RunCtx, num_doors: int, teacher: LidarDoorwayTeacher, critics: SafeCRLCritics, iters: int,
+    *, localizer: StereoVisualLocalizer | None = None,
+) -> dict:
     num_topos, horizon, eval_every = num_doors + 1, 180, min(15, max(1, iters))
-    actor_kw = dict(recurrent = True, dim_mem = 128, num_doors = num_doors, dim_vis = 48, depth_vis = 3, res_head = True)
+    is_vo = ctx.vision_only and exists(localizer)
+    actor_kw = dict(
+        recurrent = True, dim_mem = 128, num_doors = num_doors, dim_vis = 48, depth_vis = 3, res_head = True,
+        vision_only = is_vo, dim_loc_feat = localizer.dim_feat if is_vo else DIM_LOC_FEAT,
+    )
     ckpt_extra = dict(block_doorways = True, door_block_prob = ctx.door_block_prob, **actor_kw)
-    print(f'\n[Stage 2B: Pure Stereo VisionSimba + Belief GRU] iters={iters} (ZERO LiDAR / ZERO oracle at eval, device={ctx.dev})', flush = True)
+    mode_lbl = 'Vision-Only Localizer + VisionSimba + Belief GRU (ZERO pose/LiDAR/oracle at eval)' if is_vo else 'Pure Stereo VisionSimba + Belief GRU (ZERO LiDAR / ZERO oracle at eval)'
+    print(f'\n[Stage 2B: {mode_lbl}] iters={iters} device={ctx.dev}', flush = True)
 
     actor = StereoVisionApartmentActor(**actor_kw).to(ctx.dev)
     ema_actor = make_ema(actor, 0.99, ctx.dev)
-    aux_lidar_head = nn.Sequential(nn.Linear(actor.vision.dim_out, 192), nn.SiLU(), nn.Linear(192, 2 * N_RAYS)).to(ctx.dev)
-    fwd_w = np.where(np.abs(np.arctan2(np.sin(RAY_ANGLES), np.cos(RAY_ANGLES))) <= math.radians(65.), 3.0, 0.5).astype(np.float32)
-    ray_w = repeat(cast_tensor(fwd_w / fwd_w.mean(), device = ctx.dev), 'r -> (two r)', two = 2)
+    ema_localizer = make_ema(localizer, 0.995, ctx.dev) if is_vo else None
+    loc_opt = AdamW(localizer.parameters(), lr = 6e-5, weight_decay = 1e-4) if is_vo else None
+    aux_lidar_head, ray_w = _make_aux_lidar_head(actor.vision.dim_out, ctx.dev), _make_ray_weights(ctx.dev)
 
     s_params = [p for p in (*actor.parameters(), *aux_lidar_head.parameters()) if p.requires_grad]
     s_opt = AdamW(s_params, lr = 4e-4, weight_decay = 1e-4)
     s_sched = CosineAnnealingLR(s_opt, T_max = max(1, iters), eta_min = 3e-5)
     buffers = [make_replay_buffer(horizon, 224, stereo = True, num_doors = num_doors) for _ in range(num_topos)]
     vec_env, eval_env = ctx.vec_env(10, horizon, seed_off = 3000, door_block_prob = min(0.55, ctx.door_block_prob)), ctx.env(220)
-    rollouts, best_score, best_sd = RolloutState(vec_env, 10, horizon, ctx.rng, ctx.dev, num_doors = num_doors, collect_steps = 110), -1e9, None
+    rollouts, best_score, best_sd, best_loc_sd = RolloutState(vec_env, 10, horizon, ctx.rng, ctx.dev, num_doors = num_doors, collect_steps = 110), -1e9, None, None
 
     try:
-        with tqdm(range(1, iters + 1), desc = '[S2B Stereo Vision]', unit = 'it') as pbar:
+        with tqdm(range(1, iters + 1), desc = '[S2B Vision-Only]' if is_vo else '[S2B Stereo Vision]', unit = 'it') as pbar:
             for it in pbar:
                 beta = 1.0 if it <= 5 else (0.75 * max(0., 1. - (it - 5) / max(1, iters // 2)) if it <= (5 + iters // 2) else 0.0)
                 rollouts.collect(
                     actor, buffers, strict = True, is_warmup = False,
                     noise_std = 0.04 if beta > 0. else 0.025, eps_rand = 0.0, teacher = teacher, teacher_beta = beta, epistemic_prob = 1.0,
+                    localizer = ema_localizer.ema_model if is_vo else None,
                 )
                 if buffers[0].num_episodes < 2 or not any(b.num_episodes >= 2 for b in buffers[1:]):
                     continue
                 actor.train()
                 aux_lidar_head.train()
-                amse, blf, lloss = np.mean([stage2b_vision_step(actor, ema_actor, aux_lidar_head, ray_w, teacher, critics, s_opt, s_params, buffers) for _ in range(54)], axis = 0)
+                amse, blf, lloss = np.mean([
+                    stage2b_vision_step(actor, ema_actor, aux_lidar_head, ray_w, teacher, critics, s_opt, s_params, buffers, ema_localizer = ema_localizer)
+                    for _ in range(44 if is_vo else 54)
+                ], axis = 0)
+                if is_vo:
+                    for _ in range(4):
+                        localizer_online_step(localizer, ema_localizer, loc_opt, buffers, ctx.dev)
                 s_sched.step()
                 mean_len = mean_episode_len(buffers)
                 pbar.set_postfix(beta = f'{beta:.2f}', len = f'{mean_len:.0f}', mse = f'{amse:.3f}', blf = f'{blf:.3f}', ldr = f'{lloss:.3f}')
 
                 if divisible_by(it, eval_every) or it == iters:
-                    ev = eval_policy(eval_env, ema_actor.ema_model, ctx.dev, num_routes = 8, max_steps = 200, video_dir = ctx.out_dir if ctx.render_video else None, video_tag = f'it{it}')
+                    loc_eval = ema_localizer.ema_model if is_vo else None
+                    ev = eval_policy(eval_env, ema_actor.ema_model, ctx.dev, num_routes = 8, max_steps = 200, video_dir = ctx.out_dir if ctx.render_video else None, video_tag = f'it{it}', localizer = loc_eval)
                     if (score := blocked_score(ev, fp_weight = 1.5)) >= best_score:
                         best_score, best_sd = score, copy.deepcopy(ema_actor.ema_model.state_dict())
-                        ctx.save_actor(best_sd, **ckpt_extra)
+                        if is_vo:
+                            best_loc_sd = copy.deepcopy(ema_localizer.ema_model.state_dict())
+                        ctx.save_actor(best_sd, **ckpt_extra, **(_localizer_payload(localizer, best_loc_sd) if is_vo else {}))
                     tqdm.write(
-                        f'  [S2B Vision] it {it:2d}/{iters} (b={beta:.2f}) | len={mean_len:4.1f} '
+                        f'  [S2B {"VisionOnly" if is_vo else "Vision"}] it {it:2d}/{iters} (b={beta:.2f}) | len={mean_len:4.1f} '
                         f'| mse={amse:.3f} blf={blf:.3f} ldr={lloss:.3f} | {fmt_ab(ev, show_det = True)} | {ctx.elapsed:5.1f}s'
                     )
     finally:
@@ -2142,35 +2943,67 @@ def train_stage2b_vision(ctx: RunCtx, num_doors: int, teacher: LidarDoorwayTeach
         eval_env.close()
 
     actor.load_state_dict(default(best_sd, ema_actor.ema_model.state_dict()))
-    ctx.save_actor(actor.state_dict(), **ckpt_extra)
-    hdr = f'Final 16-Route Blocked-Doorway Detour Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
-    return eval_and_report(ctx.env(220), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = True)
+    if is_vo:
+        localizer.load_state_dict(default(best_loc_sd, ema_localizer.ema_model.state_dict()))
+    ctx.save_actor(actor.state_dict(), **ckpt_extra, **(_localizer_payload(localizer) if is_vo else {}))
+    hdr = f'Final 16-Route {"Vision-Only " if is_vo else ""}Blocked-Doorway Detour Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
+    return eval_and_report(ctx.env(220), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = True, localizer = localizer if is_vo else None)
 
-def train_standard(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: int) -> dict:
-    horizon, warmup = 110, 8
-    print(f'[CRL {ctx.geom_tag} + Safe-CRL + Stereo VisionSimba] iters={iters} strict@{strict_col_start} layout={ctx.layout_path or f"#{ctx.layout_seed}"} device={ctx.dev}', flush = True)
-    actor = StereoVisionApartmentActor().to(ctx.dev)
+def train_standard(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: int, *, localizer: StereoVisualLocalizer | None = None) -> dict:
+    horizon, eval_horizon, warmup = (150, 200, 8) if ctx.aliased_maze else (110, 160, 8)
+    is_vo = ctx.vision_only and exists(localizer)
+    actor_kw = dict(vision_only = True, recurrent = True, dim_mem = 128, dim_vis = 48, depth_vis = 3, res_head = True, dim_loc_feat = localizer.dim_feat) if is_vo else {}
+    mode_lbl = 'Vision-Only Localizer & Recurrent Actor' if is_vo else 'Stereo VisionSimba'
+    print(f'[CRL {ctx.geom_tag} + Safe-CRL + {mode_lbl}] iters={iters} strict@{strict_col_start} layout={ctx.layout_path or f"#{ctx.layout_seed}"} device={ctx.dev}', flush = True)
+
+    actor = StereoVisionApartmentActor(**actor_kw).to(ctx.dev)
+    aux_lidar_head = _make_aux_lidar_head(actor.vision.dim_out, ctx.dev) if is_vo else None
+    ray_w = _make_ray_weights(ctx.dev) if is_vo else None
+    ema_localizer = make_ema(localizer, 0.995, ctx.dev) if is_vo else None
+    loc_opt = AdamW(localizer.parameters(), lr = 6e-5, weight_decay = 1e-4) if is_vo else None
+    a_params = [p for p in (*actor.parameters(), *aux_lidar_head.parameters()) if p.requires_grad] if is_vo else None
+    best_loc_sd: dict[str, dict | None] = dict(sd = None)
     critics, buffers = ctx.critics(1, DIM_CRITIC_OBS, 2, gamma = 0.975, t_max = iters - warmup), [make_replay_buffer(horizon, 1536, stereo = True)]
 
     def update_fn(_it, _strict, ema_a, a_opt):
-        return np.mean([(critics.update(buffers[0]), actor_step(actor, ema_a, critics, a_opt, buffers[0]))[0] for _ in range(32)], axis = 0)
+        if not is_vo:
+            return np.mean([(critics.update(buffers[0]), actor_step(actor, ema_a, critics, a_opt, buffers[0]))[0] for _ in range(32)], axis = 0)
+        aux_lidar_head.train()
+        stats = []
+        for s_i in range(32):
+            stats.append(critics.update(buffers[0]))
+            if divisible_by(s_i, 2):
+                actor_step_vision_only(actor, ema_a, aux_lidar_head, ray_w, ema_localizer, critics, a_opt, a_params, buffers[0])
+            if divisible_by(s_i, 8):
+                localizer_online_step(localizer, ema_localizer, loc_opt, buffers, ctx.dev)
+        return np.mean(stats, axis = 0)
 
     def eval_fn(eval_env, it, ema_m, mean_len, cl, wm):
-        ev = eval_policy(eval_env, ema_m, ctx.dev, num_routes = 12, video_dir = ctx.out_dir if ctx.render_video else None, video_tag = f'it{it}')
+        ev = eval_policy(eval_env, ema_m, ctx.dev, num_routes = 12, max_steps = eval_horizon, video_dir = ctx.out_dir if ctx.render_video else None, video_tag = f'it{it}', localizer = ema_localizer.ema_model if is_vo else None)
+        loc_s = f' loc={ev["loc_cm"]:.1f}cm({ev["loc_yaw"]:.1f}°)' if 'loc_cm' in ev else ''
         tqdm.write(
-            f'  [CRL {ctx.distance_type}] it {it:3d}/{iters} | len={mean_len:4.1f} | cl={cl:.2f} wm={wm:.3f} '
-            f'| reach={ev["reach"]:5.1f}% ({ev["steps"]:4.1f}st) col={ev["col"]:4.1f}% falls={ev["falls"]:4.1f}% | {ctx.elapsed:5.1f}s'
+            f'  [CRL {ctx.distance_type}{" VO" if is_vo else ""}] it {it:3d}/{iters} | len={mean_len:4.1f} | cl={cl:.2f} wm={wm:.3f} '
+            f'| reach={ev["reach"]:5.1f}% ({ev["steps"]:4.1f}st) col={ev["col"]:4.1f}% falls={ev["falls"]:4.1f}%{loc_s} | {ctx.elapsed:5.1f}s'
         )
         return 2.5 * ev['reach'] - ev['col'] - ev['falls'], False
 
+    def on_best_fn():
+        best_loc_sd['sd'] = copy.deepcopy(ema_localizer.ema_model.state_dict())
+        return dict(**actor_kw, **_localizer_payload(localizer, best_loc_sd['sd']))
+
     train_crl(
         ctx, actor, critics, buffers, iters = iters, warmup = warmup, strict_at = strict_col_start, eval_every = eval_every,
-        horizon = horizon, eval_horizon = 160, warmup_steps = 80, noise = (0.30, 0.14, 0.04), eps = (0.16, 0.04),
-        update_fn = update_fn, eval_fn = eval_fn, desc = f'[CRL {ctx.distance_type}]',
+        horizon = horizon, eval_horizon = eval_horizon, warmup_steps = 80, noise = (0.30, 0.14, 0.04), eps = (0.16, 0.04),
+        update_fn = update_fn, eval_fn = eval_fn, desc = f'[CRL {ctx.distance_type}{" VO" if is_vo else ""}]',
+        extra_params = list(aux_lidar_head.parameters()) if is_vo else None,
+        localizer_fn = (lambda: ema_localizer.ema_model) if is_vo else None,
+        on_best_fn = on_best_fn if is_vo else None,
     )
-    ctx.save_actor(actor.state_dict())
-    hdr = f'Final 18-Route Zero-Col Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
-    return eval_and_report(ctx.env(160), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = False)
+    if is_vo:
+        localizer.load_state_dict(default(best_loc_sd['sd'], ema_localizer.ema_model.state_dict()))
+    ctx.save_actor(actor.state_dict(), **actor_kw, **(_localizer_payload(localizer) if is_vo else {}))
+    hdr = f'Final 18-Route {"Aliased-Maze " if ctx.aliased_maze else ""}{"Vision-Only " if is_vo else ""}Zero-Col Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
+    return eval_and_report(ctx.env(eval_horizon), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = False, localizer = localizer if is_vo else None)
 
 # main
 
@@ -2178,24 +3011,43 @@ def main(
     distance_type: str = 'hyperbolic', hyperbolic_curvature: float = 0.5, wm_horizon: int = 4,
     phase2_iters: int = 80, stage2a_iters: int = 70, stage2b_iters: int = 55, strict_col_start: int = 30, eval_every: int = 20,
     layout_seed: int = 10_000, layout_path: str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8,
+    vision_only: bool = False, aliased_maze: bool = False, localizer_iters: int = 1600, localizer_ckpt: str | None = None, localizer_only: bool = False,
     phase1_ckpt: str | None = None, teacher_ckpt: str | None = None, eval_ckpt: str | None = None,
     video_dir: str | None = None, render_video: bool = True, seed: int = 0, device: str | None = None,
 ):
     assert distance_type in DISTANCE_TYPES, f'unknown distance_type {distance_type!r}'
-    layout_path, phase1_ckpt, teacher_ckpt, eval_ckpt, device = layout_path or None, phase1_ckpt or None, teacher_ckpt or None, eval_ckpt or None, device or None
+    assert not (aliased_maze and block_doorways), 'aliased_maze negative control uses open identical doorways (block_doorways=False)'
+    layout_path, phase1_ckpt, teacher_ckpt, localizer_ckpt, eval_ckpt, device = (
+        layout_path or None, phase1_ckpt or None, teacher_ckpt or None, localizer_ckpt or None, eval_ckpt or None, device or None,
+    )
     dev = select_device(device)
-    out_dir = Path(default(video_dir or None, 'videos/microduck_apartment_blocked_doors' if block_doorways else 'videos/microduck_apartment_hyperbolic'))
+    default_dir = (
+        'videos/microduck_aliased_maze_vision_only' if (aliased_maze and vision_only)
+        else 'videos/microduck_aliased_maze' if aliased_maze
+        else 'videos/microduck_apartment_vision_only_blocked_doors' if (vision_only and block_doorways)
+        else 'videos/microduck_apartment_vision_only' if vision_only
+        else 'videos/microduck_apartment_blocked_doors' if block_doorways
+        else 'videos/microduck_apartment_hyperbolic'
+    )
+    out_dir = Path(default(video_dir or None, default_dir))
     out_dir.mkdir(parents = True, exist_ok = True)
 
     if exists(eval_ckpt):
         saved = torch.load(eval_ckpt, map_location = dev, weights_only = False)
         blk = bool(block_doorways or saved.get('block_doorways', False))
+        vo = bool(vision_only or saved.get('vision_only', False))
+        maze = bool(aliased_maze or saved.get('aliased_maze', False))
         eval_env = MicroDuckApartmentEnv(
             LearnedCommandWalker(Path(default(phase1_ckpt, saved['walker_ckpt']))),
             int(saved.get('layout_seed', layout_seed)), default(layout_path, saved.get('layout_path')),
-            220 if blk else 160, seed + 9000, block_doorways = blk, door_block_prob = float(saved.get('door_block_prob', door_block_prob)),
+            220 if blk else (200 if maze else 160), seed + 9000,
+            block_doorways = blk, door_block_prob = float(saved.get('door_block_prob', door_block_prob)), aliased_maze = maze,
         )
-        return eval_and_report(eval_env, StereoVisionApartmentActor.from_checkpoint(saved, dev), dev, f'Eval ({eval_ckpt})', out_dir if render_video else None, blocked = blk, show_routes = False)
+        localizer = StereoVisualLocalizer.from_checkpoint(saved, dev) if vo else None
+        return eval_and_report(
+            eval_env, StereoVisionApartmentActor.from_checkpoint(saved, dev), dev, f'Eval ({eval_ckpt})',
+            out_dir if render_video else None, blocked = blk, show_routes = False, localizer = localizer,
+        )
 
     walker_ckpt = Path(phase1_ckpt) if exists(phase1_ckpt) else find_walker(out_dir)
     if not walker_ckpt.exists():
@@ -2206,15 +3058,19 @@ def main(
     ctx = RunCtx(
         walker_ckpt, out_dir, dev, np.random.default_rng(seed),
         layout_seed = layout_seed, layout_path = layout_path, block_doorways = block_doorways, door_block_prob = door_block_prob,
-        distance_type = distance_type, hyperbolic_curvature = hyperbolic_curvature, wm_horizon = wm_horizon, render_video = render_video, seed = seed,
+        vision_only = vision_only, aliased_maze = aliased_maze, distance_type = distance_type, hyperbolic_curvature = hyperbolic_curvature,
+        wm_horizon = wm_horizon, render_video = render_video, seed = seed,
     )
+    localizer = train_visual_localizer(ctx, localizer_iters, localizer_ckpt) if (vision_only or localizer_only) else None
+    if localizer_only:
+        return dict(localizer_ckpt = str(out_dir / 'visual_localizer.pt'))
     if not block_doorways:
-        return train_standard(ctx, phase2_iters, strict_col_start, eval_every)
+        return train_standard(ctx, phase2_iters, strict_col_start, eval_every, localizer = localizer)
 
     num_doors = int(resolve_layout(layout_seed, layout_path, clutter_seed = 0, block_doorways = True, door_block_prob = 1.).door_mask.shape[0])
     assert num_doors > 0, 'block_doorways=True requires a layout with at least one blockable doorway'
     teacher, critics = train_stage2a_teacher(ctx, num_doors, stage2a_iters, teacher_ckpt)
-    return train_stage2b_vision(ctx, num_doors, teacher, critics, stage2b_iters)
+    return train_stage2b_vision(ctx, num_doors, teacher, critics, stage2b_iters, localizer = localizer)
 
 if __name__ == '__main__':
     fire.Fire(main)
