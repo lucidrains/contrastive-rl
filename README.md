@@ -164,12 +164,15 @@ wait until 3-5k steps at least
 
 ### microduck stereo-vision apartment navigation
 
-End-to-end stereo `VisionSimba` policy navigating a cluttered 6-room apartment with rigid-body contacts and fail-on-first-collision evaluation, combining hyperbolic geodesic [LatentRolloutContrastiveRL](https://arxiv.org/abs/2610.20009) with Safe-CRL survival barriers:
+Stereo `VisionSimba` policy navigating a cluttered 6-room apartment with rigid-body contacts and fail-on-first-collision evaluation, combining hyperbolic geodesic [LatentRolloutContrastiveRL](https://arxiv.org/abs/2610.20009) with Safe-CRL survival barriers. With `--block_doorways`, interior doorways are randomly sealed with apartment objects and a recurrent stereo-vision policy reroutes around the apartment via an alternate path using vision alone (left: open doorway direct route; right: same start/goal with doorway blocked by a bench):
 
-<a href="./assets/microduck_apartment.mp4"><img src="./assets/microduck_apartment.webp" width="500px"></img></a>
+<a href="./assets/microduck_apartment.mp4"><img src="./assets/microduck_apartment.webp" width="720px"></img></a>
 
 ```shell
 $ uv run train_microduck_apartment.py
+
+# with randomly blocked doorways (vision-only rerouting)
+$ uv run train_microduck_apartment.py --block_doorways
 ```
 
 ## citations
