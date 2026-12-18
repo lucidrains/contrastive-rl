@@ -173,6 +173,31 @@ $ uv run train_microduck_apartment.py
 
 # with randomly blocked doorways (vision-only rerouting)
 $ uv run train_microduck_apartment.py --block_doorways
+
+# pure-pixel recurrent navigation (32x32 stereo + GRU + IMU, no localizer)
+$ uv run train_microduck_apartment.py --vision_only
+```
+
+### real2sim2real via phone-slam
+
+For controllable navigation of a robot in your apartment/home: simulated handheld phone walkthrough (`48x64` RGB + IMU) -> streaming `TTTWrapper(SemanticVGGT)` ([VGGT](https://arxiv.org/abs/2503.11651) + [end-to-end TTT](https://arxiv.org/abs/2512.23675) via `vit-pytorch`) + `BEVLayoutNet` -> vectorized `slam_layout.json` -> pure-pixel `32x32` stereo `VisionSimba + GRU` policy trained strictly inside the scanned layout under `sim2real_dr` (no localizer, pose, or LiDAR) -> zero-shot transfer back to the unseen ground-truth apartment with unseen clutter.
+
+On held-out `RandomApartment(90003)`: `5.2 cm` ATE, `2.0 cm` wall Chamfer (`93.1%` F1), `24/24` (`100%`) strict zero-collision zero-shot reach (`0/8` blind-stereo). On cyclic 6-room `ProceduralApartment(10_000)`: `43/50` (`86%`) strict zero-collision.
+
+<a href="./assets/microduck_apartment_real2sim2real.mp4"><img src="./assets/microduck_apartment_real2sim2real.webp" width="720px"></img></a>
+
+```shell
+# train phone-SLAM
+$ uv run slam_microduck_apartment.py train
+
+# scan unseen apartment -> slam_layout.json + .py
+$ uv run slam_microduck_apartment.py scan --target random --apt_seed 90003
+
+# end-to-end real2sim2real
+$ uv run slam_microduck_apartment.py e2e --target random --apt_seed 90003
+
+# superimposed orthographic floorplan + live 3D web UI
+$ uv run web_microduck_apartment.py
 ```
 
 ## citations
@@ -438,5 +463,29 @@ $ uv run train_microduck_apartment.py --block_doorways
     archivePrefix = {arXiv},
     primaryClass = {cs.LG},
     url     = {https://arxiv.org/abs/2610.20009}
+}
+```
+
+```bibtex
+@misc{wang2025vggtvisualgeometrygrounded,
+    title   = {VGGT: Visual Geometry Grounded Transformer},
+    author  = {Jianyuan Wang and Minghao Chen and Nikita Karaev and Andrea Vedaldi and Christian Rupprecht and David Novotny},
+    year    = {2025},
+    eprint  = {2503.11651},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.CV},
+    url     = {https://arxiv.org/abs/2503.11651}
+}
+```
+
+```bibtex
+@misc{tandon2025e2ettt,
+    title   = {End-to-End Test-Time Training for Long Context},
+    author  = {Arnuv Tandon and Karan Dalal and Xinhao Li and Daniel Koceja and Marcel Rød and Sam Buchanan and Xiaolong Wang and Jure Leskovec and Sanmi Koyejo and Tatsunori Hashimoto and Carlos Guestrin and Jed McCaleb and Yejin Choi and Yu Sun},
+    year    = {2025},
+    eprint  = {2512.23675},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2512.23675}
 }
 ```

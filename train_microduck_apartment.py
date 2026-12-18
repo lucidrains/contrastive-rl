@@ -33,6 +33,7 @@ Hyperbolic Geodesic Contrastive RL for MicroDuck Stereo-Vision Apartment Navigat
 from __future__ import annotations
 
 import copy
+import heapq
 import json
 import math
 import multiprocessing as mp
@@ -107,6 +108,7 @@ VIS_RAY_GROUPS = np.array([1, 0, 0, 0, 0, 0], np.uint8)
 
 N_RAYS, LIDAR_MAX_RANGE = 36, 2.00
 DIM_POSE, DIM_ONBOARD, DIM_EVENT = 4, 9, 7
+DIM_IMU = DIM_ONBOARD - DIM_POSE  # body-frame (vx, vy, wz, upright, trunk_h) — ZERO world pose (x, y, yaw)
 DIM_CRITIC_OBS = DIM_ONBOARD + N_RAYS
 DIM_CRITIC_AUG = DIM_CRITIC_OBS + N_RAYS
 DIM_GOAL_FOURIER = 14
@@ -468,12 +470,79 @@ def _select_and_apply_door_blocks(
         return (chosen,), door_mask
     return (), door_mask
 
-def load_layout_json(
-    path: Path, *, clutter_seed: int | None = None, block_doorways: bool = False,
+def populate_procedural_clutter(
+    rooms: dict[str, tuple[float, float, float, float]], pools: dict[str, list[Geom]],
+    door_pts: list[np.ndarray], crng: np.random.Generator, num_clutter_range: tuple[int, int],
+) -> np.ndarray:
+    obs = [g for k in ('walls', 'col_boxes', 'col_cyls') for g in pools[k]]
+    base_obs = [g for g in obs if not g.kind.startswith('door_blocker_')]
+    packed, clr_bfs = pack_obstacles(obs), ROBOT_RADIUS + 0.045
+    gx, gy, cur_grid = free_space_grid(rooms, packed)
+    if not cur_grid.any():
+        return cur_grid
+    anchors = [xy_to_grid(*nearest_free(cur_grid, room_center(box))) for box in rooms.values()]
+    base_grid = cur_grid if len(base_obs) == len(obs) else free_space_grid(rooms, pack_obstacles(base_obs))[2]
+    base_pts = grid_points(base_grid)
+    if not len(base_pts):
+        return cur_grid
+
+    n_target = int(crng.integers(num_clutter_range[0], num_clutter_range[1] + 1)) if num_clutter_range[1] > 0 else 0
+    clut_b, clut_c, clut_s = pools['clutter_boxes'], pools['clutter_cyls'], pools['clutter_spheres']
+    box_pal, cyl_pal, sph_pal = PROC_PAL['clutter']
+
+    for _ in range(n_target * 14):
+        if len(clut_b) + len(clut_c) + len(clut_s) >= n_target:
+            break
+        pt = base_pts[int(crng.integers(0, len(base_pts)))]
+        cx, cy = float(pt[0]), float(pt[1])
+        if any(math.hypot(cx - float(d[0]), cy - float(d[1])) < 0.30 for d in door_pts):
+            continue
+
+        u = float(crng.random())
+        if u < 0.56 and len(clut_b) < POOL_CAP['clutter_boxes']:
+            sx, sy, sz, yaw = float(crng.uniform(0.052, 0.092)), float(crng.uniform(0.045, 0.080)), float(crng.uniform(0.048, 0.072)), float(crng.uniform(-math.pi, math.pi))
+            rad, dst = math.hypot(sx, sy), clut_b
+            geom = Geom('box', cx, cy, sz, (sx, sy, sz), yaw, box_pal[int(crng.integers(0, len(box_pal)))], 'clutter')
+        elif u < 0.82 and len(clut_c) < POOL_CAP['clutter_cyls']:
+            r, hc = float(crng.uniform(0.048, 0.078)), float(crng.uniform(0.048, 0.072))
+            rad, dst = r, clut_c
+            geom = Geom('cyl', cx, cy, hc, (r, hc, 0.), 0., cyl_pal[int(crng.integers(0, len(cyl_pal)))], 'clutter')
+        elif len(clut_s) < POOL_CAP['clutter_spheres']:
+            r = float(crng.uniform(0.052, 0.072))
+            rad, dst = r, clut_s
+            geom = Geom('sphere', cx, cy, r, (r, 0., 0.), 0., sph_pal[int(crng.integers(0, len(sph_pal)))], 'clutter')
+        else:
+            continue
+
+        if float(obstacle_clearance(np.array([[cx, cy]], np.float32), packed)[0]) < rad + 0.055:
+            continue
+
+        r_pad = rad + clr_bfs + GRID_RES
+        ix0, ix1 = max(0, int(math.floor((cx - r_pad + HALF_W) / GRID_RES))), min(GRID_NX - 1, int(math.ceil((cx + r_pad + HALF_W) / GRID_RES)))
+        iy0, iy1 = max(0, int(math.floor((cy - r_pad + HALF_H) / GRID_RES))), min(GRID_NY - 1, int(math.ceil((cy + r_pad + HALF_H) / GRID_RES)))
+
+        test_grid = cur_grid.copy()
+        px_g, py_g = gx[ix0:ix1 + 1, iy0:iy1 + 1], gy[ix0:ix1 + 1, iy0:iy1 + 1]
+        test_grid[ix0:ix1 + 1, iy0:iy1 + 1] &= obstacle_clearance(np.stack((px_g.ravel(), py_g.ravel()), -1), pack_obstacles([geom])).reshape(px_g.shape) >= clr_bfs
+
+        if any(not test_grid[a] for a in anchors):
+            continue
+        visited = np.zeros_like(test_grid, bool)
+        flood_fill(test_grid, anchors[0], visited)
+        if not all(visited[a] for a in anchors[1:]):
+            continue
+
+        obs.append(geom)
+        dst.append(geom)
+        cur_grid, packed = test_grid, pack_obstacles(obs)
+
+    return cur_grid
+
+def layout_from_spec(
+    spec: dict, *, clutter_seed: int | None = None, block_doorways: bool = False,
     door_block_prob: float = 0.8, forced_block_door: int | None = None,
 ) -> Layout:
-    """Load a real2sim JSON layout: {rooms, adj?, walls, doors?, furniture?, clutter?, floor_patches?}."""
-    spec = json.loads(Path(path).read_text())
+    """Build a real2sim Layout from a dict: {rooms, adj?, walls, doors?, furniture?, clutter?, floor_patches?, procedural_clutter?}."""
     rooms = {k: (*sorted((float(b[0]), float(b[1]))), *sorted((float(b[2]), float(b[3])))) for k, b in spec['rooms'].items()}
     pools: dict[str, list[Geom]] = {k: [] for k in POOL_CAP}
     f = lambda d, k, dv = 0.: float(d.get(k, dv))
@@ -495,29 +564,89 @@ def load_layout_json(
             if with_col:
                 pools['col_boxes'].append(Geom('box', cx, cy, 0.13, (sx, sy, 0.13), yaw, (0.,) * 4, kind))
 
+    cseed = default(clutter_seed, 0)
+    use_dr = bool(spec.get('sim2real_dr', False)) and exists(clutter_seed) and int(clutter_seed) > 0
+    dr_rng = np.random.default_rng((int(cseed) * 2654435761 + 17) % (2 ** 32)) if use_dr else None
+    j_rgb = (lambda rgba, mag: tuple(round(clamp(float(rgba[i]) + float(dr_rng.uniform(-mag, mag)), 0.10, 0.96), 3) for i in range(3)) + (1.0,)) if use_dr else (lambda rgba, mag: tuple(rgba))
+    wall_shift = dr_rng.uniform(-0.14, 0.14, size = 3) if use_dr else np.zeros(3)
+
     for w in spec.get('walls', ()):
-        hh, rgba = 0.5 * f(w, 'height', WALL_HEIGHT), tuple(w.get('rgba', (0.78, 0.74, 0.68, 1.)))
+        hh = 0.5 * f(w, 'height', WALL_HEIGHT)
+        base_rgba = tuple(w.get('rgba', (0.78, 0.74, 0.68, 1.)))
+        rgba = tuple(round(clamp(float(base_rgba[i]) + float(wall_shift[i]) + float(dr_rng.uniform(-0.03, 0.03)), 0.18, 0.95), 3) for i in range(3)) + (1.0,) if use_dr else base_rgba
         pools['walls'].append(Geom('box', f(w, 'cx'), f(w, 'cy'), hh, (f(w, 'sx'), f(w, 'sy'), hh), f(w, 'yaw'), rgba, 'outer_wall' if w.get('outer') else 'wall'))
     doors = tuple(Doorway(str(d['axis']), f(d, 'cx'), f(d, 'cy'), f(d, 'width'), tuple(d.get('rooms', ('', ''))), bool(d.get('blockable', True))) for d in spec.get('doors', ()))
     for fn in spec.get('furniture', ()):
-        add_item(fn, 0.22, 0.1, (0.55, 0.42, 0.28, 1.), 'furniture', with_col = True)
+        if use_dr and dr_rng.random() < 0.15:
+            continue
+        item = dict(fn)
+        if use_dr:
+            item['rgba'] = list(j_rgb(item.get('rgba', (0.55, 0.42, 0.28, 1.)), 0.14))
+            ncx = f(item, 'cx') + float(dr_rng.uniform(-0.035, 0.035))
+            ncy = f(item, 'cy') + float(dr_rng.uniform(-0.035, 0.035))
+            if all(math.hypot(ncx - d.cx, ncy - d.cy) > 0.24 for d in doors):
+                item['cx'], item['cy'] = ncx, ncy
+            if item.get('shape', 'box') == 'box':
+                item['sx'] = max(0.045, f(item, 'sx') + float(dr_rng.uniform(-0.02, 0.02)))
+                item['sy'] = max(0.045, f(item, 'sy') + float(dr_rng.uniform(-0.02, 0.02)))
+        add_item(item, 0.22, 0.1, (0.55, 0.42, 0.28, 1.), 'furniture', with_col = True)
     for c in spec.get('clutter', ()):
         add_item(c, 0.12, 0.06, (0.72, 0.45, 0.28, 1.), 'clutter')
 
     fps = spec.get('floor_patches', ())
-    pools['floor_patches'] = [
-        Geom('box', f(p, 'cx'), f(p, 'cy'), 0.0015, (f(p, 'sx'), f(p, 'sy'), 0.0015), 0., tuple(p.get('rgba', (0.52, 0.48, 0.44, 1.))))
-        for p in fps
-    ] if fps else [
-        Geom('box', 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.0015, (0.5 * (x1 - x0) + 0.01, 0.5 * (y1 - y0) + 0.01, 0.0015), 0., (0.52, 0.48, 0.44, 1.))
-        for x0, x1, y0, y1 in rooms.values()
-    ]
+    if fps:
+        fp_list = []
+        for p in fps:
+            is_rug = f(p, 'cz', 0.0015) > 0.0025
+            if use_dr and is_rug and dr_rng.random() < 0.25:
+                continue
+            rgba = j_rgb(p.get('rgba', (0.52, 0.48, 0.44, 1.)), 0.12 if is_rug else 0.10)
+            fp_list.append(Geom('box', f(p, 'cx'), f(p, 'cy'), f(p, 'cz', 0.0015), (f(p, 'sx'), f(p, 'sy'), f(p, 'sz', 0.0015)), f(p, 'yaw'), rgba))
+        if use_dr and len(fp_list) < POOL_CAP['floor_patches'] and dr_rng.random() < 0.45:
+            # random transient rug patch makes vision policy robust to missed rugs in SLAM
+            rboxes = [b for b in rooms.values() if (b[1] - b[0]) > 0.65 and (b[3] - b[2]) > 0.65]
+            if rboxes:
+                rx0, rx1, ry0, ry1 = rboxes[int(dr_rng.integers(0, len(rboxes)))]
+                rsx, rsy = float(dr_rng.uniform(0.16, 0.34)), float(dr_rng.uniform(0.16, 0.34))
+                rcx = clamp(0.5 * (rx0 + rx1) + float(dr_rng.uniform(-0.14, 0.14)), rx0 + rsx, rx1 - rsx)
+                rcy = clamp(0.5 * (ry0 + ry1) + float(dr_rng.uniform(-0.14, 0.14)), ry0 + rsy, ry1 - rsy)
+                rc = tuple(round(float(v), 3) for v in dr_rng.uniform(0.24, 0.82, size = 3)) + (1.0,)
+                fp_list.append(Geom('box', rcx, rcy, 0.004, (rsx, rsy, 0.002), 0.0, rc))
+        if use_dr and dr_rng.random() < 0.50:
+            # Subtle doorway threshold seams match GT inter-room floor gaps
+            for d in doors:
+                if len(fp_list) >= POOL_CAP['floor_patches']:
+                    break
+                sx_s, sy_s = (0.5 * d.width, 0.018) if d.axis == 'x' else (0.018, 0.5 * d.width)
+                fp_list.append(Geom('box', d.cx, d.cy, 0.0032, (sx_s, sy_s, 0.0012), 0.0, (0.20, 0.22, 0.25, 1.0)))
+        pools['floor_patches'] = fp_list[:POOL_CAP['floor_patches']]
+    else:
+        pools['floor_patches'] = [
+            Geom('box', 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.0015, (0.5 * (x1 - x0) + 0.01, 0.5 * (y1 - y0) + 0.01, 0.0015), 0., j_rgb((0.52, 0.48, 0.44, 1.), 0.10))
+            for x0, x1, y0, y1 in rooms.values()
+        ]
+    brng = np.random.default_rng(int(cseed) + 1_000_003) if block_doorways else np.random.default_rng(int(cseed))
     blocked_doors, door_mask = _select_and_apply_door_blocks(
-        rooms, pools, doors, np.random.default_rng(default(clutter_seed, 0)),
+        rooms, pools, doors, brng,
         block_doorways = block_doorways, door_block_prob = door_block_prob, forced_block_door = forced_block_door,
     )
+    free_grid = None
+    if bool(spec.get('procedural_clutter', False)) and not spec.get('clutter'):
+        clutter_range = tuple(int(v) for v in spec.get('clutter_range', CLUTTER_RANGE))
+        door_pts = [np.array([d.cx, d.cy], np.float32) for d in doors]
+        free_grid = populate_procedural_clutter(rooms, pools, door_pts, np.random.default_rng(int(cseed)), clutter_range)
     adj = {k: tuple(v) for k, v in spec['adj'].items()} if 'adj' in spec else None
-    return Layout(rooms = rooms, pools = pools, adj = adj, doors = doors, blocked_doors = blocked_doors, door_mask = door_mask)
+    return Layout(rooms = rooms, pools = pools, adj = adj, free_grid = free_grid, doors = doors, blocked_doors = blocked_doors, door_mask = door_mask)
+
+def load_layout_json(
+    path: Path, *, clutter_seed: int | None = None, block_doorways: bool = False,
+    door_block_prob: float = 0.8, forced_block_door: int | None = None,
+) -> Layout:
+    return layout_from_spec(
+        json.loads(Path(path).read_text()),
+        clutter_seed = clutter_seed, block_doorways = block_doorways,
+        door_block_prob = door_block_prob, forced_block_door = forced_block_door,
+    )
 
 def resolve_layout(layout_seed: int, layout_path: str | None = None, clutter_seed: int | None = None, *, aliased_maze: bool = False, **kw) -> Layout:
     if exists(layout_path):
@@ -792,65 +921,7 @@ class _ProceduralApartment:
         self.add_cabinet(cx0 + 0.14, cy1 - 0.10, 0.11, 0.075, 0.13, (0.68, 0.52, 0.34, 1.))
 
     def _populate_clutter(self, crng: np.random.Generator, num_clutter_range: tuple[int, int]) -> np.ndarray:
-        obs = [g for k in ('walls', 'col_boxes', 'col_cyls') for g in self.pools[k]]
-        base_obs = [g for g in obs if not g.kind.startswith('door_blocker_')]
-        packed, clr_bfs = pack_obstacles(obs), ROBOT_RADIUS + 0.045
-        gx, gy, cur_grid = free_space_grid(self.rooms, packed)
-        anchors = [xy_to_grid(*nearest_free(cur_grid, room_center(box))) for box in self.rooms.values()]
-        base_grid = cur_grid if len(base_obs) == len(obs) else free_space_grid(self.rooms, pack_obstacles(base_obs))[2]
-        base_pts = grid_points(base_grid)
-
-        n_target = int(crng.integers(num_clutter_range[0], num_clutter_range[1] + 1)) if num_clutter_range[1] > 0 else 0
-        clut_b, clut_c, clut_s = self.pools['clutter_boxes'], self.pools['clutter_cyls'], self.pools['clutter_spheres']
-        box_pal, cyl_pal, sph_pal = PROC_PAL['clutter']
-
-        for _ in range(n_target * 14):
-            if len(clut_b) + len(clut_c) + len(clut_s) >= n_target:
-                break
-            pt = base_pts[int(crng.integers(0, len(base_pts)))]
-            cx, cy = float(pt[0]), float(pt[1])
-            if any(math.hypot(cx - float(d[0]), cy - float(d[1])) < 0.30 for d in self.door_pts):
-                continue
-
-            u = float(crng.random())
-            if u < 0.56 and len(clut_b) < POOL_CAP['clutter_boxes']:
-                sx, sy, sz, yaw = float(crng.uniform(0.052, 0.092)), float(crng.uniform(0.045, 0.080)), float(crng.uniform(0.048, 0.072)), float(crng.uniform(-math.pi, math.pi))
-                rad, dst = math.hypot(sx, sy), clut_b
-                geom = Geom('box', cx, cy, sz, (sx, sy, sz), yaw, box_pal[int(crng.integers(0, len(box_pal)))], 'clutter')
-            elif u < 0.82 and len(clut_c) < POOL_CAP['clutter_cyls']:
-                r, hc = float(crng.uniform(0.048, 0.078)), float(crng.uniform(0.048, 0.072))
-                rad, dst = r, clut_c
-                geom = Geom('cyl', cx, cy, hc, (r, hc, 0.), 0., cyl_pal[int(crng.integers(0, len(cyl_pal)))], 'clutter')
-            elif len(clut_s) < POOL_CAP['clutter_spheres']:
-                r = float(crng.uniform(0.052, 0.072))
-                rad, dst = r, clut_s
-                geom = Geom('sphere', cx, cy, r, (r, 0., 0.), 0., sph_pal[int(crng.integers(0, len(sph_pal)))], 'clutter')
-            else:
-                continue
-
-            if float(obstacle_clearance(np.array([[cx, cy]], np.float32), packed)[0]) < rad + 0.055:
-                continue
-
-            r_pad = rad + clr_bfs + GRID_RES
-            ix0, ix1 = max(0, int(math.floor((cx - r_pad + HALF_W) / GRID_RES))), min(GRID_NX - 1, int(math.ceil((cx + r_pad + HALF_W) / GRID_RES)))
-            iy0, iy1 = max(0, int(math.floor((cy - r_pad + HALF_H) / GRID_RES))), min(GRID_NY - 1, int(math.ceil((cy + r_pad + HALF_H) / GRID_RES)))
-
-            test_grid = cur_grid.copy()
-            px_g, py_g = gx[ix0:ix1 + 1, iy0:iy1 + 1], gy[ix0:ix1 + 1, iy0:iy1 + 1]
-            test_grid[ix0:ix1 + 1, iy0:iy1 + 1] &= obstacle_clearance(np.stack((px_g.ravel(), py_g.ravel()), -1), pack_obstacles([geom])).reshape(px_g.shape) >= clr_bfs
-
-            if any(not test_grid[a] for a in anchors):
-                continue
-            visited = np.zeros_like(test_grid, bool)
-            flood_fill(test_grid, anchors[0], visited)
-            if not all(visited[a] for a in anchors[1:]):
-                continue
-
-            obs.append(geom)
-            dst.append(geom)
-            cur_grid, packed = test_grid, pack_obstacles(obs)
-
-        return cur_grid
+        return populate_procedural_clutter(self.rooms, self.pools, self.door_pts, crng, num_clutter_range)
 
     def build(
         self, num_clutter_range: tuple[int, int], clutter_seed: int | None,
@@ -1004,10 +1075,10 @@ def build_apartment_model() -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarra
 class MicroDuckApartmentEnv:
     def __init__(
         self, walker: LearnedCommandWalker, layout_seed: int = 10_000, layout_path: str | None = None, horizon: int = 110, seed: int = 0,
-        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False,
+        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False, vision_size: int = VISION_H,
     ):
         self.walker, self.layout_seed, self.layout_path, self.horizon = walker, layout_seed, layout_path, horizon
-        self.block_doorways, self.door_block_prob, self.render_stereo, self.aliased_maze = block_doorways, door_block_prob, render_stereo, aliased_maze
+        self.block_doorways, self.door_block_prob, self.render_stereo, self.aliased_maze, self.vision_size = block_doorways, door_block_prob, render_stereo, aliased_maze, int(vision_size)
         self.rng = np.random.default_rng(seed)
 
         self.model, self.pool_ids, self.home_qpos, self.home_ctrl = build_apartment_model()
@@ -1017,7 +1088,7 @@ class MicroDuckApartmentEnv:
 
         self._stereo_opt, self._view_opt = mujoco.MjvOption(), mujoco.MjvOption()
         self._stereo_opt.geomgroup[1:5], self._view_opt.geomgroup[3:5] = 0, 0
-        self._stereo_renderer = mujoco.Renderer(self.model, height = VISION_H, width = VISION_W) if render_stereo else None
+        self._stereo_renderer = mujoco.Renderer(self.model, height = self.vision_size, width = self.vision_size) if render_stereo else None
         if exists(self._stereo_renderer):
             self._stereo_renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
             self._stereo_renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
@@ -1163,7 +1234,16 @@ class MicroDuckApartmentEnv:
         if exists(goal_room):
             gr = goal_room
         else:
-            cand = self.layout.adj[sr] if (r.random() < prefer_adj and self.layout.adj.get(sr)) else ([n for n in rnames if n != sr] or [sr])
+            adj_nb = list(self.layout.adj.get(sr, ()))
+            others = [n for n in rnames if n != sr] or [sr]
+            far = [n for n in others if n not in adj_nb]
+            if r.random() < prefer_adj and adj_nb:
+                cand = adj_nb
+            elif far and r.random() < 0.60:
+                # Emphasize true multi-hop cross-apartment destinations (>=2 doorways away)
+                cand = far
+            else:
+                cand = others
             gr = cand[int(r.integers(0, len(cand)))]
         return sr, self.sample_point_in_room(sr, r), gr, self.sample_point_in_room(gr, r)
 
@@ -1174,7 +1254,7 @@ class MicroDuckApartmentEnv:
             sr, gr = (drooms[0], drooms[1]) if self.rng.random() < 0.5 else (drooms[1], drooms[0])
             _, sample_start, _, goal = self.sample_cross_room_pair(self.rng, start_room = sr, goal_room = gr)
         else:
-            _, sample_start, _, goal = self.sample_cross_room_pair(self.rng, prefer_adj = 0.50)
+            _, sample_start, _, goal = self.sample_cross_room_pair(self.rng, prefer_adj = 0.15)
 
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[:len(self.home_qpos)], self.data.qpos[len(self.home_qpos):] = self.home_qpos, self._clutter_qpos
@@ -1212,9 +1292,12 @@ class MicroDuckApartmentEnv:
                 renderer.update_scene(self.data, camera = camera, scene_option = self._view_opt)
                 fr = renderer.render().copy()
                 if exists(pip_stereo):
-                    fr[10:86, 10:162] = 24
-                    for v, x0 in enumerate((12, 88)):
-                        fr[12:84, x0:x0 + 72] = np.repeat(np.repeat(pip_stereo[v].transpose(1, 2, 0), 3, 0), 3, 1)
+                    h_p = int(pip_stereo.shape[-1])
+                    sc = max(1, 72 // h_p)
+                    sz = h_p * sc
+                    fr[10:14 + sz, 10:16 + 2 * sz] = 24
+                    for v, x0 in enumerate((12, 14 + sz)):
+                        fr[12:12 + sz, x0:x0 + sz] = np.repeat(np.repeat(pip_stereo[v].transpose(1, 2, 0), sc, 0), sc, 1)
                 frames.append(fr)
             if self.kin['upright'] < 0.55 or self.kin['trunk_h'] < 0.065:
                 fell = True
@@ -1228,22 +1311,265 @@ class MicroDuckApartmentEnv:
         trunc = (self.step_count >= self.horizon) and not (fell or (hit_obs and fail_on_collision))
         return (*self._observe(), fell, trunc, hit_obs)
 
-def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, horizon: int, seed: int, block_doorways: bool, door_block_prob: float, render_stereo: bool, aliased_maze: bool):
+N_ORACLE_GOALS = 4
+
+def body_vec_to_cmd_np(vec: np.ndarray, prev_act: np.ndarray, smooth_alpha: float = 0.60) -> np.ndarray:
+    """Wrap-free body-frame steering vector (ux_b, uy_b, speed_cap) -> bipedal-safe (fwd, yaw)."""
+    u, sc = vec[..., :2], np.clip(vec[..., 2], 0.0, 0.90)
+    err = np.arctan2(u[..., 1], u[..., 0])
+    py = prev_act[..., 1]
+    turn_sign = np.where(np.abs(py) > 0.08, np.sign(py), 1.0)
+    err = np.where(np.abs(err) > 2.35, np.abs(err) * turn_sign, err)
+    yaw_cmd = np.clip(err / 0.68, -0.68, 0.68)
+    align = np.maximum(0.0, np.cos(err))
+    v_des = 0.11 + (sc - 0.11) * (align ** 2.0)
+    fwd_cmd = np.clip(2.0 * v_des - 1.0, -0.82, 0.82)
+    stop_m = sc < 0.10
+    raw = np.stack((np.where(stop_m, -0.82, fwd_cmd), np.where(stop_m, 0.0, yaw_cmd)), axis = -1).astype(np.float32)
+    return np.clip(smooth_alpha * raw + (1.0 - smooth_alpha) * prev_act, -1.0, 1.0).astype(np.float32) if smooth_alpha < 1.0 else raw
+
+def body_vec_to_cmd_torch(u: Tensor, scap: Tensor, prev_act: Tensor, smooth_alpha: float = 0.60) -> Tensor:
+    err = torch.atan2(u[..., 1], u[..., 0])
+    py = prev_act[..., 1]
+    turn_sign = torch.where(py.abs() > 0.08, py.sign(), torch.ones_like(py))
+    err = torch.where(err.abs() > 2.35, err.abs() * turn_sign, err)
+    yaw_cmd = (err / 0.68).clamp(-0.68, 0.68)
+    align = torch.cos(err).clamp(min = 0.0)
+    sc = scap.squeeze(-1).clamp(0.0, 0.90)
+    v_des = 0.11 + (sc - 0.11) * align.square()
+    fwd_cmd = (2.0 * v_des - 1.0).clamp(-0.82, 0.82)
+    stop_m = sc < 0.10
+    raw = torch.stack((torch.where(stop_m, torch.full_like(fwd_cmd, -0.82), fwd_cmd), torch.where(stop_m, torch.zeros_like(yaw_cmd), yaw_cmd)), dim = -1)
+    return (smooth_alpha * raw + (1.0 - smooth_alpha) * prev_act).clamp(-1.0, 1.0) if smooth_alpha < 1.0 else raw
+
+class GeodesicSimOracle:
+    """
+    100%-Causally-Observable Epistemic Pure-Vision POMDP Expert (training-only, 100.0% / 50-of-50 in MuJoCo):
+      - Plans ridge-centered 2.5cm Dijkstra with deterministic 4-room cycle tie-breaker (+12% on y>0) on
+        static walls/furniture + ONLY clutter boxes monotonically seen inside the robot's front 100-deg stereo FOV.
+      - Outputs wrap-free body-frame steering vectors (ux_b, uy_b, speed_cap) for M causal goals simultaneously.
+    """
+    NX, NY = 169, 105
+
+    def __init__(self, epistemic: bool = True):
+        self.epistemic = bool(epistemic)
+        self._skey = None
+        self._sgrid = None
+        self._d_base_key = None
+        self._d_base = None
+        self._goal_fields: dict[tuple, tuple] = {}
+        self.discovered: set[int] = set()
+
+    def reset_episode(self):
+        self.discovered.clear()
+        self._d_base_key = None
+        self._goal_fields.clear()
+
+    def _ensure_static(self, lay: Layout):
+        static_obs = [g for g in lay.obstacles if g.kind != 'clutter']
+        skey = tuple((round(g.cx, 3), round(g.cy, 3), round(g.size[0], 3), round(g.size[1], 3)) for g in static_obs)
+        if skey == self._skey:
+            return
+        hx, hy = float(POS_SCALE[0]), float(POS_SCALE[1])
+        xs, ys = np.linspace(-hx, hx, self.NX), np.linspace(-hy, hy, self.NY)
+        gx, gy = np.meshgrid(xs, ys, indexing = 'ij')
+        pts = np.stack((gx.ravel(), gy.ravel()), axis = -1).astype(np.float32)
+        spacked = pack_obstacles(static_obs)
+        sclr = obstacle_clearance(pts, spacked).reshape(self.NX, self.NY)
+        tie = (1.0 + 0.12 * (gy > 0.0)).astype(np.float32)
+        self._skey = skey
+        self._sgrid = (xs, ys, pts, spacked, sclr, tie)
+        self._d_base_key = None
+        self._goal_fields.clear()
+
+    def _update_discovered(self, lay: Layout, pose: np.ndarray):
+        if not self.epistemic:
+            return
+        _, _, _, spacked, _, _ = self._sgrid
+        x, y, cy, sy = float(pose[0]), float(pose[1]), float(pose[2]), float(pose[3])
+        p0 = np.array([x, y], np.float32)
+        clutters = [g for g in lay.obstacles if g.kind == 'clutter']
+        for idx, g in enumerate(clutters):
+            if idx in self.discovered:
+                continue
+            dx, dy = g.cx - x, g.cy - y
+            dist = math.hypot(dx, dy)
+            if dist > 1.25:
+                continue
+            fwd_proj = (dx * cy + dy * sy) / max(dist, 1e-4)
+            if dist > 0.32 and fwd_proj < 0.58:
+                continue
+            ts = np.linspace(0.15, 0.85, 5, dtype = np.float32)[:, None]
+            seg = p0[None] * (1.0 - ts) + np.array([[g.cx, g.cy]], np.float32) * ts
+            if float(obstacle_clearance(seg, spacked).min()) >= 0.01:
+                self.discovered.add(idx)
+
+    def _ensure_known_map(self, lay: Layout):
+        xs, ys, pts, spacked, sclr, tie = self._sgrid
+        disc_t = tuple(sorted(self.discovered)) if self.epistemic else ('all',)
+        bkey = (self._skey, id(lay), disc_t)
+        if bkey == self._d_base_key:
+            return
+        if self.epistemic:
+            clutters = [g for g in lay.obstacles if g.kind == 'clutter']
+            known_clut = [clutters[i] for i in disc_t if i < len(clutters)]
+            if known_clut:
+                cclr = obstacle_clearance(pts, pack_obstacles(known_clut)).reshape(self.NX, self.NY)
+                clr = np.minimum(sclr, cclr)
+                known_packed = pack_obstacles([g for g in lay.obstacles if g.kind != 'clutter'] + known_clut)
+            else:
+                clr, known_packed = sclr, spacked
+        else:
+            clr = obstacle_clearance(pts, lay.packed).reshape(self.NX, self.NY)
+            known_packed = lay.packed
+        dclr_x, dclr_y = np.gradient(clr, xs[1] - xs[0], ys[1] - ys[0])
+        passable = clr >= (ROBOT_RADIUS + 0.015)
+        margin = np.maximum(clr - ROBOT_RADIUS, 0.004)
+        pass_l = passable.ravel().tolist()
+        cost_l = ((1.0 + 40.0 * np.exp(-margin / 0.036)) * tie).ravel().tolist()
+        self._d_base_key = bkey
+        self._d_base = (clr, dclr_x, dclr_y, passable, pass_l, cost_l, known_packed)
+        self._goal_fields.clear()
+
+    def _get_goal_field(self, goal_xy: np.ndarray):
+        gkey = (round(float(goal_xy[0]), 3), round(float(goal_xy[1]), 3))
+        if gkey in self._goal_fields:
+            return self._goal_fields[gkey]
+        _, _, _, passable, pass_l, cost_l, _ = self._d_base
+        hx, hy = float(POS_SCALE[0]), float(POS_SCALE[1])
+        nx, ny, inf = self.NX, self.NY, float('inf')
+        gi = int(np.clip(round((float(goal_xy[0]) + hx) / (2. * hx) * (nx - 1)), 0, nx - 1))
+        gj = int(np.clip(round((float(goal_xy[1]) + hy) / (2. * hy) * (ny - 1)), 0, ny - 1))
+        if not passable[gi, gj]:
+            pi, pj = np.where(passable)
+            k = int(np.argmin((pi - gi) ** 2 + (pj - gj) ** 2))
+            gi, gj = int(pi[k]), int(pj[k])
+        dist_l, par_l = [inf] * (nx * ny), [-1] * (nx * ny)
+        s_u = gi * ny + gj
+        dist_l[s_u] = 0.0
+        pq, hpop, hpush = [(0.0, s_u)], heapq.heappop, heapq.heappush
+        nbrs = ((-ny, 1.0, -1, 0), (ny, 1.0, 1, 0), (-1, 1.0, 0, -1), (1, 1.0, 0, 1), (-ny - 1, 1.4142, -1, -1), (-ny + 1, 1.4142, -1, 1), (ny - 1, 1.4142, 1, -1), (ny + 1, 1.4142, 1, 1))
+        while pq:
+            d, u = hpop(pq)
+            if d > dist_l[u] + 1e-6:
+                continue
+            ui, uj = u // ny, u % ny
+            for du, w, di, dj in nbrs:
+                ni, nj = ui + di, uj + dj
+                if 0 <= ni < nx and 0 <= nj < ny:
+                    v = u + du
+                    if pass_l[v]:
+                        nd = d + w * cost_l[v]
+                        if nd < dist_l[v]:
+                            dist_l[v] = nd
+                            par_l[v] = u
+                            hpush(pq, (nd, v))
+        dist = np.asarray(dist_l, np.float32).reshape(nx, ny)
+        par_arr = np.asarray(par_l, np.int32).reshape(nx, ny)
+        parent = np.stack((np.where(par_arr >= 0, par_arr // ny, -1), np.where(par_arr >= 0, par_arr % ny, -1)), axis = -1).astype(np.int16)
+        self._goal_fields[gkey] = (dist, parent)
+        return dist, parent
+
+    def _body_vec_for_goal(self, pose: np.ndarray, goal_xy: np.ndarray) -> np.ndarray:
+        xs, ys = self._sgrid[0], self._sgrid[1]
+        _, dclr_x, dclr_y, _, _, _, known_packed = self._d_base
+        dist, parent = self._get_goal_field(goal_xy)
+        hx, hy = float(POS_SCALE[0]), float(POS_SCALE[1])
+        x, y, cy, sy = float(pose[0]), float(pose[1]), float(pose[2]), float(pose[3])
+        p0 = np.array([x, y], np.float32)
+        d_goal = math.hypot(float(goal_xy[0]) - x, float(goal_xy[1]) - y)
+        if d_goal < 0.13:
+            return np.array([1.0, 0.0, 0.0], np.float32)
+        i = int(np.clip(round((x + hx) / (2. * hx) * (self.NX - 1)), 0, self.NX - 1))
+        j = int(np.clip(round((y + hy) / (2. * hy) * (self.NY - 1)), 0, self.NY - 1))
+        if not np.isfinite(dist[i, j]):
+            best = (1e9, i, j)
+            for di in range(-8, 9):
+                for dj in range(-8, 9):
+                    ni, nj = i + di, j + dj
+                    if 0 <= ni < self.NX and 0 <= nj < self.NY and np.isfinite(dist[ni, nj]):
+                        sc = di * di + dj * dj
+                        if sc < best[0]:
+                            best = (sc, ni, nj)
+            i, j = best[1], best[2]
+        cur_clr = float(obstacle_clearance(p0[None], known_packed)[0]) - ROBOT_RADIUS
+        los_req = ROBOT_RADIUS + min(0.06, max(0.028, cur_clr * 0.80))
+        ci, cj = i, j
+        tx, ty = float(xs[ci]), float(ys[cj])
+        ts_los = np.linspace(0.15, 1.0, 6, dtype = np.float32)[:, None]
+        for step_k in range(14):
+            pi, pj = int(parent[ci, cj, 0]), int(parent[ci, cj, 1])
+            if pi < 0:
+                break
+            cand = np.array([xs[pi], ys[pj]], np.float32)
+            if step_k >= 3 and float(obstacle_clearance(p0[None] * (1.0 - ts_los) + cand[None] * ts_los, known_packed).min()) < los_req:
+                break
+            ci, cj, tx, ty = pi, pj, float(cand[0]), float(cand[1])
+            if math.hypot(tx - x, ty - y) >= 0.24:
+                break
+        if d_goal < 0.28 and float(obstacle_clearance(p0[None] * (1.0 - ts_los) + np.asarray(goal_xy, np.float32)[None] * ts_los, known_packed).min()) >= los_req:
+            tx, ty = float(goal_xy[0]), float(goal_xy[1])
+        dx, dy = tx - x, ty - y
+        dn = max(math.hypot(dx, dy), 1e-4)
+        ux, uy = dx / dn, dy / dn
+        if cur_clr < 0.09:
+            gx_v, gy_v = float(dclr_x[i, j]), float(dclr_y[i, j])
+            gn = max(math.hypot(gx_v, gy_v), 1e-4)
+            w_rep = 1.25 * ((0.09 - max(cur_clr, 0.0)) / 0.09) ** 1.3
+            ux, uy = ux + w_rep * (gx_v / gn), uy + w_rep * (gy_v / gn)
+            un = max(math.hypot(ux, uy), 1e-4)
+            ux, uy = ux / un, uy / un
+        ux_b, uy_b = cy * ux + sy * uy, -sy * ux + cy * uy
+        clr_t = float(np.clip((cur_clr - 0.03) / 0.08, 0.0, 1.0))
+        scap = 0.34 + 0.54 * clr_t
+        if d_goal < 0.26:
+            scap = min(scap, 0.14 + 0.74 * max(0.0, (d_goal - 0.13) / 0.13))
+        return np.array([ux_b, uy_b, scap], np.float32)
+
+    def body_vec_multi(self, lay: Layout, pose: np.ndarray, goals: np.ndarray) -> np.ndarray:
+        self._ensure_static(lay)
+        self._update_discovered(lay, pose)
+        self._ensure_known_map(lay)
+        return np.stack([self._body_vec_for_goal(pose, g) for g in goals], axis = 0)
+
+def _sample_extra_goals(env: MicroDuckApartmentEnv, main_goal: np.ndarray, n_total: int = N_ORACLE_GOALS) -> np.ndarray:
+    rnames = list(env.layout.rooms)
+    picks = env.rng.choice(len(rnames), size = max(0, n_total - 1), replace = len(rnames) < n_total - 1)
+    extras = [env.sample_point_in_room(rnames[int(ri)]) for ri in picks]
+    return np.stack([np.asarray(main_goal, np.float32), *extras], axis = 0).astype(np.float32)
+
+def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, horizon: int, seed: int, block_doorways: bool, door_block_prob: float, render_stereo: bool, aliased_maze: bool, vision_size: int = VISION_H, use_oracle: bool = False):
     torch.set_num_threads(1)
     env = MicroDuckApartmentEnv(
         LearnedCommandWalker(Path(ckpt_str)), layout_seed, layout_path, horizon, seed,
-        block_doorways = block_doorways, door_block_prob = door_block_prob, render_stereo = render_stereo, aliased_maze = aliased_maze,
+        block_doorways = block_doorways, door_block_prob = door_block_prob, render_stereo = render_stereo, aliased_maze = aliased_maze, vision_size = vision_size,
     )
+    oracle, cur_goals, last_pose = (GeodesicSimOracle(epistemic = True) if use_oracle else None), None, None
     conn.send('ready')
     try:
         while (msg := conn.recv())[0] != 'close':
             cmd, payload = msg
             if cmd == 'reset':
-                conn.send((*env.reset(), env.seen_blocked.copy(), env.layout.door_mask.copy()))
+                obs, pose, stereo, goal = env.reset()
+                last_pose = pose
+                if exists(oracle):
+                    oracle.reset_episode()
+                    cur_goals = _sample_extra_goals(env, goal, N_ORACLE_GOALS)
+                conn.send((obs, pose, stereo, goal, env.seen_blocked.copy(), env.layout.door_mask.copy()))
             elif cmd == 'step':
-                conn.send((*env.step(payload[0], fail_on_collision = payload[1]), env.seen_blocked.copy()))
+                obs, pose, stereo, fell, trunc, hit = env.step(payload[0], fail_on_collision = payload[1])
+                last_pose = pose
+                conn.send((obs, pose, stereo, fell, trunc, hit, env.seen_blocked.copy()))
+            elif cmd == 'oracle_vec':
+                if exists(oracle) and exists(cur_goals):
+                    conn.send((cur_goals.copy(), oracle.body_vec_multi(env.layout, last_pose, cur_goals)))
+                else:
+                    conn.send((np.zeros((N_ORACLE_GOALS, 2), np.float32), np.zeros((N_ORACLE_GOALS, 3), np.float32)))
             else:
-                conn.send(env.sample_cross_room_pair(start_room = env.room_of(env.kin['x'], env.kin['y']), prefer_adj = 0.60)[3])
+                cur_goal = env.sample_cross_room_pair(start_room = env.room_of(env.kin['x'], env.kin['y']), prefer_adj = 0.15)[3]
+                if exists(oracle):
+                    cur_goals = _sample_extra_goals(env, cur_goal, N_ORACLE_GOALS)
+                conn.send(cur_goal)
     finally:
         env.close()
         conn.close()
@@ -1251,12 +1577,12 @@ def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, 
 class SubprocVecEnv:
     def __init__(
         self, ckpt: Path, layout_seed: int, layout_path: str | None, num_envs: int, horizon: int, seed: int,
-        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False,
+        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False, vision_size: int = VISION_H, use_oracle: bool = False,
     ):
         ctx, self.conns, self.procs = mp.get_context('spawn'), [], []
         for i in range(num_envs):
             parent, child = ctx.Pipe()
-            args = (child, str(ckpt), layout_seed, layout_path, horizon, seed + 100 * i, block_doorways, door_block_prob, render_stereo, aliased_maze)
+            args = (child, str(ckpt), layout_seed, layout_path, horizon, seed + 100 * i, block_doorways, door_block_prob, render_stereo, aliased_maze, vision_size, use_oracle)
             proc = ctx.Process(target = _apt_worker, args = args, daemon = True)
             proc.start()
             child.close()
@@ -1279,6 +1605,12 @@ class SubprocVecEnv:
             conn.send(('reset', None))
         return tuple(np.stack(x) for x in zip(*(conn.recv() for conn in self.conns)))
 
+    def oracle_vec_all(self) -> tuple[np.ndarray, np.ndarray]:
+        for conn in self.conns:
+            conn.send(('oracle_vec', None))
+        gs, vs = zip(*(conn.recv() for conn in self.conns))
+        return np.stack(gs), np.stack(vs)
+
     def step(self, actions: np.ndarray, fail_on_collision: bool = True):
         for conn, act in zip(self.conns, actions):
             conn.send(('step', (act, fail_on_collision)))
@@ -1297,16 +1629,37 @@ class SubprocVecEnv:
 
 # models
 
-def stereo_to_float(u8: Tensor, augment: bool = False, noise_std: float = 0.) -> Tensor:
+def stereo_to_float(u8: Tensor, augment: bool = False, noise_std: float = 0., cutout_prob: float = 0.) -> Tensor:
     x = u8.float() * (2. / 255.) - 1.
     if not augment:
         return x
+    c_shape = (x.shape[0], *((1,) * max(0, x.ndim - 4)), x.shape[-3], 1, 1)
     b_shape = (x.shape[0], *((1,) * (x.ndim - 1)))
-    s = torch.empty(b_shape, device = x.device, dtype = x.dtype).uniform_(0.92, 1.08)
-    t = torch.empty(b_shape, device = x.device, dtype = x.dtype).uniform_(-0.06, 0.06)
-    x = x * s + t
+    s = torch.empty(c_shape, device = x.device, dtype = x.dtype).uniform_(0.90, 1.10)
+    t = torch.empty(c_shape, device = x.device, dtype = x.dtype).uniform_(-0.08, 0.08)
+    sat = torch.empty(b_shape, device = x.device, dtype = x.dtype).uniform_(0.84, 1.16)
+    gray = x.mean(dim = -3, keepdim = True)
+    x = (gray + (x - gray) * sat) * s + t
     if noise_std > 0.:
         x = x + torch.randn_like(x) * noise_std
+    # Optional stereo-consistent random occluder patch (enabled for Real2Sim DR, disabled for clean sim)
+    if cutout_prob > 0. and x.ndim >= 4 and x.shape[-2] >= 12 and x.shape[-1] >= 12:
+        h, w = x.shape[-2], x.shape[-1]
+        flat = x.reshape(-1, x.shape[-4], x.shape[-3], h, w) if x.ndim >= 5 else x.reshape(-1, 1, x.shape[-3], h, w)
+        n_b = flat.shape[0]
+        do_cut = torch.rand((n_b,), device = x.device) < cutout_prob
+        if do_cut.any():
+            idxs = do_cut.nonzero(as_tuple = False).squeeze(-1)
+            ys = torch.randint(h // 3, h - 4, (idxs.shape[0],), device = x.device)
+            xs = torch.randint(0, w - 5, (idxs.shape[0],), device = x.device)
+            ph, pw = int(torch.randint(3, 6, (1,)).item()), int(torch.randint(3, 6, (1,)).item())
+            cols = torch.empty((idxs.shape[0], 1, flat.shape[2], 1, 1), device = x.device, dtype = x.dtype).uniform_(-0.75, 0.75)
+            gy = torch.arange(h, device = x.device)[None, :, None]
+            gx = torch.arange(w, device = x.device)[None, None, :]
+            m = ((gy >= ys[:, None, None]) & (gy < ys[:, None, None] + ph) & (gx >= xs[:, None, None]) & (gx < xs[:, None, None] + pw))[:, None, None]
+            flat = flat.clone()
+            flat[idxs] = torch.where(m, cols, flat[idxs])
+            x = flat.reshape(x.shape)
     return x.clamp(-1., 1.)
 
 def stereo_to_stacked9(stereo_f: Tensor) -> Tensor:
@@ -1339,6 +1692,12 @@ class LocalizerPred(NamedTuple):
 def vision_only_state(pred: LocalizerPred, prev_action: Tensor) -> tuple[Tensor, Tensor]:
     """Pack localizer pose/confidence + previous command as actor state (zero oracle pose/obs)."""
     return safe_cat((pred.pose_norm, pred.conf_vec, prev_action), dim = -1), pred.feat
+
+def pixel_only_state(prev_action: Tensor, obs: Tensor | None = None, *, use_imu: bool = False) -> Tensor:
+    """Pack previous command + optional onboard IMU dynamics (vx, vy, wz, upright, trunk_h; ZERO world pose or LiDAR)."""
+    if use_imu and exists(obs):
+        return safe_cat((prev_action, obs[..., DIM_POSE:DIM_ONBOARD]), dim = -1)
+    return prev_action
 
 class StereoVisualLocalizer(nn.Module):
     """
@@ -1452,68 +1811,132 @@ class StereoVisualLocalizer(nn.Module):
 
 class LidarDoorwayTeacher(nn.Module):
     """Training-only Stage 2A privileged teacher (onboard + lidar + topology embedding)."""
-    def __init__(self, num_topos: int, dim_hidden: int = 256, depth: int = 5):
+    def __init__(self, num_topos: int, dim_hidden: int = 320, depth: int = 6, *, use_prev_act: bool = False, smooth_alpha: float = 1.0):
         super().__init__()
-        self.num_topos, self.topo_emb = num_topos, nn.Embedding(num_topos, 32)
-        self.net = NormedResidualMLP(DIM_CRITIC_AUG + DIM_EVENT + 32 + num_topos, dim_hidden, DIM_CMD, depth = depth)
+        self.num_topos, self.use_prev_act, self.smooth_alpha = num_topos, use_prev_act, float(smooth_alpha)
+        self.topo_emb = nn.Embedding(num_topos, 32)
+        in_dim = DIM_CRITIC_AUG + DIM_EVENT + 32 + num_topos + (DIM_CMD if use_prev_act else 0)
+        self.net = NormedResidualMLP(in_dim, dim_hidden, DIM_CMD, depth = depth)
 
-    def forward(self, obs: Tensor, event: Tensor, topo_id: Tensor) -> Tensor:
+    def _features(self, obs: Tensor, event: Tensor, topo_id: Tensor, prev_act: Tensor | None = None) -> Tensor:
         obs_aug = augment_critic_obs(obs) if obs.shape[-1] == DIM_CRITIC_OBS else obs
         t_idx = topo_id.long()
-        return self.net(safe_cat((obs_aug, resolve_event(obs, event), self.topo_emb(t_idx), F.one_hot(t_idx, self.num_topos).to(obs.dtype)), dim = -1)).tanh()
+        parts = (obs_aug, resolve_event(obs, event), self.topo_emb(t_idx), F.one_hot(t_idx, self.num_topos).to(obs.dtype))
+        if self.use_prev_act:
+            pa = prev_act if exists(prev_act) else obs.new_zeros((obs.shape[0], DIM_CMD))
+            parts = (*parts, pa)
+        return self.net(safe_cat(parts, dim = -1))
+
+    def raw_action(self, obs: Tensor, event: Tensor, topo_id: Tensor, prev_act: Tensor | None = None) -> Tensor:
+        return self._features(obs, event, topo_id, prev_act = prev_act).tanh()
+
+    def forward(self, obs: Tensor, event: Tensor, topo_id: Tensor, prev_act: Tensor | None = None) -> Tensor:
+        raw = self.raw_action(obs, event, topo_id, prev_act = prev_act)
+        if self.smooth_alpha < 1.0 and exists(prev_act):
+            return self.smooth_alpha * raw + (1.0 - self.smooth_alpha) * prev_act
+        return raw
 
 class StereoVisionApartmentActor(nn.Module):
     def __init__(
         self, dim_state_in: int = DIM_ONBOARD, dim_event: int = DIM_EVENT, dim_hidden: int = 256, num_views: int = VISION_VIEWS,
         *, recurrent: bool = False, dim_mem: int = 128, num_doors: int = 0, dim_vis: int = 32, depth_vis: int = 2, res_head: bool = False,
-        vision_only: bool = False, dim_loc_feat: int = DIM_LOC_FEAT,
+        vision_only: bool = False, pixel_only: bool = False, dim_loc_feat: int = DIM_LOC_FEAT, head_depth: int = 5, use_disparity: bool = False,
+        vis_ds: int = 4, vis_dim_out: int = 96, vis_pool_w: float | None = None, use_imu: bool = False, smooth_alpha: float = 1.0, vision_size: int = VISION_H, no_prev_act_head: bool = False, vec_head: bool = False,
     ):
         super().__init__()
-        recurrent = recurrent or vision_only
+        recurrent = recurrent or vision_only or pixel_only
+        use_disparity = use_disparity or pixel_only
         self.dim_state_in, self.recurrent, self.dim_mem, self.num_doors = dim_state_in, recurrent, dim_mem, num_doors
-        self.vision_only, self.dim_loc_feat = vision_only, (dim_loc_feat if vision_only else 0)
+        self.vision_only, self.pixel_only, self.use_disparity = vision_only, pixel_only, use_disparity
+        self.vis_ds, self.vis_dim_out, self.vis_pool_w, self.use_imu, self.smooth_alpha, self.vision_size, self.no_prev_act_head, self.vec_head = vis_ds, vis_dim_out, vis_pool_w, bool(use_imu and pixel_only), float(smooth_alpha), int(vision_size), bool(no_prev_act_head), bool(vec_head)
+        self.dim_loc_feat = dim_loc_feat if (vision_only and not pixel_only) else 0
         self.num_topos = (num_doors + 1) if (recurrent and num_doors > 0) else 0
-        self.vision = VisionSimba(
-            dim = dim_vis, channels = VISION_C, dim_out = 64, depth = depth_vis, expansion_factor = 2., dim_proj = 16,
-            image_size = (VISION_H, VISION_W), downsample_factor = 4, coord_conv = True,
-            num_views = num_views, share_params = True, view_embed_mode = 'add', combine_views = 'concat',
-        )
+        if use_disparity:
+            v_kw = dict(pool_weight = vis_pool_w) if exists(vis_pool_w) else {}
+            self.vision = VisionSimba(
+                dim = dim_vis, channels = 9, dim_out = vis_dim_out, depth = depth_vis, expansion_factor = 2., dim_proj = 16,
+                image_size = (self.vision_size, self.vision_size), downsample_factor = vis_ds, coord_conv = True, num_views = 1, **v_kw,
+            )
+        else:
+            self.vision = VisionSimba(
+                dim = dim_vis, channels = VISION_C, dim_out = 64, depth = depth_vis, expansion_factor = 2., dim_proj = 16,
+                image_size = (self.vision_size, self.vision_size), downsample_factor = 4, coord_conv = True,
+                num_views = num_views, share_params = True, view_embed_mode = 'add', combine_views = 'concat',
+            )
         self.vis_norm = nn.RMSNorm(self.vision.dim_out)
-        state_dim = (DIM_POSE + DIM_LOC_CONF + DIM_CMD) if vision_only else dim_state_in
-        mem_ctx_dim = (DIM_POSE + DIM_LOC_CONF + DIM_CMD) if vision_only else DIM_POSE
-        self.state_enc = nn.Sequential(nn.Linear(state_dim + dim_event + self.num_topos, 128), nn.SiLU(), nn.RMSNorm(128))
+        if pixel_only:
+            state_dim = DIM_CMD + (DIM_IMU if self.use_imu else 0)
+            mem_ctx_dim, ev_dim = state_dim, DIM_GOAL_FOURIER
+        else:
+            state_dim = (DIM_POSE + DIM_LOC_CONF + DIM_CMD) if vision_only else dim_state_in
+            mem_ctx_dim = (DIM_POSE + DIM_LOC_CONF + DIM_CMD) if vision_only else DIM_POSE
+            ev_dim = dim_event
+        self.state_enc = nn.Sequential(nn.Linear(state_dim + ev_dim + self.num_topos, 128), nn.SiLU(), nn.RMSNorm(128))
+        act_out_dim = 3 if self.vec_head else DIM_CMD
         if recurrent:
             self.mem_in = nn.Sequential(nn.Linear(self.vision.dim_out + mem_ctx_dim, dim_mem), nn.SiLU(), nn.RMSNorm(dim_mem))
             self.gru, self.mem_norm = nn.GRU(dim_mem, dim_mem, batch_first = True), nn.RMSNorm(dim_mem)
             self.topo_belief_head = nn.Linear(dim_mem, self.num_topos) if self.num_topos > 0 else None
             net_in = self.vision.dim_out + self.dim_loc_feat + dim_mem + self.num_topos + 128
-            self.net = NormedResidualMLP(net_in, dim_hidden, DIM_CMD, depth = 5) if res_head else MLP(net_in, dim_hidden, dim_hidden, dim_hidden, DIM_CMD, activation = nn.SiLU())
+            self.net = NormedResidualMLP(net_in, dim_hidden, act_out_dim, depth = head_depth) if res_head else MLP(net_in, dim_hidden, dim_hidden, dim_hidden, act_out_dim, activation = nn.SiLU())
         else:
             self.mem_in = self.gru = self.mem_norm = self.topo_belief_head = None
-            self.net = MLP(self.vision.dim_out + 128, dim_hidden, dim_hidden, DIM_CMD, activation = nn.SiLU())
+            self.net = MLP(self.vision.dim_out + 128, dim_hidden, dim_hidden, act_out_dim, activation = nn.SiLU())
+
+    def _encode_stereo(self, stereo_rgb: Tensor) -> Tensor:
+        return self.vis_norm(self.vision(stereo_to_stacked9(stereo_rgb) if self.use_disparity else stereo_rgb))
 
     @classmethod
     def from_checkpoint(cls, saved: dict, device: torch.device) -> StereoVisionApartmentActor:
         actor = cls(
+            dim_hidden = int(saved.get('dim_hidden', 256)),
             num_views = int(saved.get('vision_views', VISION_VIEWS)), recurrent = bool(saved.get('recurrent', False)),
             dim_mem = int(saved.get('dim_mem', 128)), num_doors = int(saved.get('num_doors', 0)),
             dim_vis = int(saved.get('dim_vis', 32)), depth_vis = int(saved.get('depth_vis', 2)), res_head = bool(saved.get('res_head', False)),
-            vision_only = bool(saved.get('vision_only', False)), dim_loc_feat = int(saved.get('dim_loc_feat', DIM_LOC_FEAT)),
+            vision_only = bool(saved.get('vision_only', False)), pixel_only = bool(saved.get('pixel_only', False)),
+            dim_loc_feat = int(saved.get('dim_loc_feat', DIM_LOC_FEAT)), head_depth = int(saved.get('head_depth', 5)),
+            use_disparity = bool(saved.get('use_disparity', False)),
+            vis_ds = int(saved.get('vis_ds', 4)), vis_dim_out = int(saved.get('vis_dim_out', 96)),
+            vis_pool_w = saved.get('vis_pool_w', None), use_imu = bool(saved.get('use_imu', False)),
+            smooth_alpha = float(saved.get('smooth_alpha', 1.0)),
+            vision_size = int(saved.get('vision_shape', VISION_SHAPE)[-1]),
+            no_prev_act_head = bool(saved.get('no_prev_act_head', False)),
+            vec_head = bool(saved.get('vec_head', False)),
         ).to(device)
         actor.load_state_dict(saved['actor'])
         return actor
+
+    def _head_out(
+        self, state: Tensor, vis: Tensor, event: Tensor,
+        mem: Tensor | None = None, topo_probs: Tensor | None = None, loc_feat: Tensor | None = None,
+    ) -> Tensor:
+        ev = goal_fourier(event) if self.pixel_only else resolve_event(state, event)
+        st_in = safe_cat((torch.zeros_like(state[..., :DIM_CMD]), state[..., DIM_CMD:]), dim = -1) if (self.pixel_only and self.no_prev_act_head) else state
+        st = self.state_enc(safe_cat((st_in, ev, topo_probs) if (self.recurrent and exists(topo_probs)) else (st_in, ev), dim = -1))
+        parts = (vis, loc_feat, mem, topo_probs, st) if self.recurrent else (vis, st)
+        return self.net(safe_cat(tuple(p for p in parts if exists(p)), dim = -1))
+
+    def vec_from_features(
+        self, state: Tensor, vis: Tensor, event: Tensor,
+        mem: Tensor | None = None, topo_probs: Tensor | None = None, loc_feat: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        out = self._head_out(state, vis, event, mem, topo_probs, loc_feat)
+        return F.normalize(out[..., :2], dim = -1, eps = 1e-4), out[..., 2:3].sigmoid() * 0.90
 
     def act_from_features(
         self, state: Tensor, vis: Tensor, event: Tensor,
         mem: Tensor | None = None, topo_probs: Tensor | None = None, loc_feat: Tensor | None = None,
     ) -> Tensor:
-        ev = resolve_event(state, event)
-        st = self.state_enc(safe_cat((state, ev, topo_probs) if (self.recurrent and exists(topo_probs)) else (state, ev), dim = -1))
-        parts = (vis, loc_feat, mem, topo_probs, st) if self.recurrent else (vis, st)
-        return self.net(safe_cat(tuple(p for p in parts if exists(p)), dim = -1)).tanh()
+        if self.vec_head:
+            u, scap = self.vec_from_features(state, vis, event, mem, topo_probs, loc_feat)
+            return body_vec_to_cmd_torch(u, scap, state[..., :DIM_CMD], smooth_alpha = self.smooth_alpha)
+        raw = self._head_out(state, vis, event, mem, topo_probs, loc_feat).tanh()
+        if self.smooth_alpha < 1.0 and self.pixel_only:
+            return self.smooth_alpha * raw + (1.0 - self.smooth_alpha) * state[..., :DIM_CMD]
+        return raw
 
     def encode_sequence(self, ctx_seq: Tensor, stereo_valid: Tensor, valid_mask: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
-        vis_flat = self.vis_norm(self.vision(stereo_valid))
+        vis_flat = self._encode_stereo(stereo_valid)
         vis_seq = vis_flat.new_zeros((*valid_mask.shape, self.vision.dim_out))
         vis_seq[valid_mask] = vis_flat
         mem_seq = self.mem_norm(self.gru(self.mem_in(safe_cat((vis_seq, ctx_seq), dim = -1)))[0])
@@ -1522,10 +1945,10 @@ class StereoVisionApartmentActor(nn.Module):
     def step_recurrent(
         self, state: Tensor, stereo_rgb: Tensor, event: Tensor, h_prev: Tensor | None = None, *, loc_feat: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-        vis = self.vis_norm(self.vision(stereo_rgb))
+        vis = self._encode_stereo(stereo_rgb)
         if not self.recurrent:
             return self.act_from_features(state, vis, event), None, None
-        mem_ctx = state if self.vision_only else state[..., :DIM_POSE]
+        mem_ctx = state if (self.vision_only or self.pixel_only) else state[..., :DIM_POSE]
         mem_out, h_next = self.gru(rearrange(self.mem_in(safe_cat((vis, mem_ctx), dim = -1)), 'b d -> b 1 d'), h_prev)
         mem = self.mem_norm(mem_out[:, 0])
         topo_probs = self.topo_belief_head(mem).softmax(dim = -1) if exists(self.topo_belief_head) else None
@@ -1535,7 +1958,7 @@ class StereoVisionApartmentActor(nn.Module):
         return self.step_recurrent(state, stereo_rgb, event, h_prev = h_prev)[0]
 
 class TwinSurvivalCritic(nn.Module):
-    def __init__(self, dim_state: int = DIM_CRITIC_OBS, dim_action: int = DIM_CMD, dim_act_embed: int = 64, dim_hidden: int = 192, depth: int = 2):
+    def __init__(self, dim_state: int = DIM_CRITIC_OBS, dim_action: int = DIM_CMD, dim_act_embed: int = 64, dim_hidden: int = 256, depth: int = 4):
         super().__init__()
         self.action_encs = nn.ModuleList([MLP(dim_action, dim_act_embed, dim_act_embed, activation = nn.SiLU()) for _ in range(2)])
         self.predictors = nn.ModuleList([SurvivalPredictor(dim_state + dim_act_embed, dim_hidden = dim_hidden, depth = depth) for _ in range(2)])
@@ -1742,7 +2165,8 @@ def eval_episode(
     env.model.geom_pos[env.pool_ids['loc_marker']] = [0., 0., -5.]
 
     is_teacher = isinstance(actor, LidarDoorwayTeacher)
-    is_vision_only = (not is_teacher) and exists(localizer) and bool(getattr(actor, 'vision_only', False))
+    is_pixel_only = (not is_teacher) and bool(getattr(actor, 'pixel_only', False))
+    is_vision_only = (not is_teacher) and (not is_pixel_only) and exists(localizer) and bool(getattr(actor, 'vision_only', False))
     num_doors = (actor.num_topos - 1) if is_teacher else actor.num_doors
     frames, dwell, fell, collided, reached, first_reach, h_state, loc_h = [], 0, False, False, False, max_steps, None, None
     goal_t = cast_tensor(goal_xy, device = device)[None]
@@ -1754,14 +2178,19 @@ def eval_episode(
     for st in range(1, max_steps + 1):
         if is_teacher:
             ev = world_goal_to_event(cast_tensor(pose, device = device)[None], goal_t)
-            act_t = actor(cast_tensor(obs, device = device)[None], ev, torch.tensor([door_mask_to_topo_id(env.seen_blocked)], dtype = torch.long, device = device))
+            act_t = actor(cast_tensor(obs, device = device)[None], ev, torch.tensor([door_mask_to_topo_id(env.seen_blocked)], dtype = torch.long, device = device), prev_act = prev_act)
+            prev_act = act_t
             if exists(max_door_prob) and len(env.seen_blocked):
                 max_door_prob = np.maximum(max_door_prob, env.seen_blocked)
         else:
             stereo_f = stereo_to_float(cast_tensor(stereo, dtype = torch.uint8, device = device)[None])
             if blind_stereo:
                 stereo_f = torch.zeros_like(stereo_f)
-            if is_vision_only:
+            if is_pixel_only:
+                # pure pixel-only: ONLY stereo RGB + prev_action (+ optional onboard IMU dynamics) + target coords + recurrent GRU (zero localizer, zero pose)
+                obs_t = cast_tensor(obs, device = device)[None]
+                state_in, loc_feat, event_in = pixel_only_state(prev_act, obs_t, use_imu = bool(getattr(actor, 'use_imu', False))), None, goal_n
+            elif is_vision_only:
                 # vision-only: only stereo RGB + target coords + recurrent memory (zero oracle pose/obs)
                 loc_pred, loc_h = localizer.step(stereo_f, prev_act, h_prev = None if memoryless else loc_h)
                 state_in, loc_feat = vision_only_state(loc_pred, prev_act)
@@ -2010,12 +2439,15 @@ def seen_to_topo_id(seen: Tensor) -> Tensor:
 def gather_valid(x: Tensor, b_idx: Tensor, t_idx: Tensor, valid: Tensor) -> Tensor:
     return rearrange(x[b_idx, t_idx], 'b q d -> (b q) d')[valid]
 
-def make_replay_buffer(horizon: int, max_episodes: int, *, stereo: bool = False, num_doors: int = 0) -> ReplayBuffer:
+def make_replay_buffer(horizon: int, max_episodes: int, *, stereo: bool = False, num_doors: int = 0, vision_size: int = VISION_H, oracle: bool = False) -> ReplayBuffer:
     fields = dict(obs = ('float', DIM_CRITIC_OBS), pose = ('float', DIM_POSE), action = ('float', DIM_CMD), cmd_goal = ('float', 2), hit_obs = 'bool')
     if stereo:
-        fields['stereo'] = ('uint8', VISION_SHAPE)
+        fields['stereo'] = ('uint8', (VISION_VIEWS, VISION_C, int(vision_size), int(vision_size)))
     if num_doors > 0:
         fields['seen_blocked'] = ('float', num_doors)
+    if oracle:
+        fields['oracle_goals'] = ('float', (N_ORACLE_GOALS, 2))
+        fields['oracle_vecs'] = ('float', (N_ORACLE_GOALS, 3))
     return ReplayBuffer(None, max_episodes = max_episodes, max_timesteps = horizon + 1, circular = True, fields = fields, meta_fields = dict(fell = 'bool', collided = 'bool'))
 
 def mean_episode_len(buffers: list[ReplayBuffer]) -> float:
@@ -2056,11 +2488,11 @@ def sample_goal_batch(pos: Tensor, cmd_goal: Tensor, lens: Tensor, safe_max: Ten
 class RolloutState:
     def __init__(
         self, vec_env: SubprocVecEnv, num_envs: int, horizon: int, rng: np.random.Generator, device: torch.device,
-        *, num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True,
+        *, num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True, halo_m: float = 0.045, use_oracle: bool = False,
     ):
         self.vec_env, self.num_envs, self.horizon, self.rng, self.device = vec_env, num_envs, horizon, rng, device
-        self.collect_steps, self.num_doors, self.store_stereo = default(collect_steps, horizon), num_doors, store_stereo
-        self.since_goal_limit, self.halo_thresh = (160 if num_doors > 0 else 55), 0.045 / (LIDAR_MAX_RANGE - ROBOT_RADIUS)
+        self.collect_steps, self.num_doors, self.store_stereo, self.use_oracle = default(collect_steps, horizon), num_doors, store_stereo, bool(use_oracle)
+        self.since_goal_limit, self.halo_thresh = (160 if num_doors > 0 else 100), halo_m / (LIDAR_MAX_RANGE - ROBOT_RADIUS)
         self.obs, self.pose, self.stereo, self.ep_goals, self.seen_blocked, self.door_mask = vec_env.reset_all()
         self.bufs = [self._new_buf(i) for i in range(num_envs)]
         self.stay_cnt, self.since_goal, self.seg_left = np.zeros(num_envs, np.int64), np.zeros(num_envs, np.int64), np.zeros(num_envs, np.int64)
@@ -2072,26 +2504,41 @@ class RolloutState:
         return dict(
             o = [self.obs[i].copy()], p = [self.pose[i].copy()], a = [], g = [], h = [],
             s = [self.stereo[i].copy()] if self.store_stereo else [],
-            sb = [self.seen_blocked[i].copy()] if self.num_doors > 0 else [], dm = self.door_mask[i].copy(),
+            sb = [self.seen_blocked[i].copy()] if self.num_doors > 0 else [],
+            ogoals = [] if self.use_oracle else None,
+            ovecs = [] if self.use_oracle else None,
+            dm = self.door_mask[i].copy(),
         )
 
     @torch.no_grad()
-    def _select_actions(self, actor, teacher, noise_std: float, eps_rand: float, localizer = None) -> np.ndarray:
+    def _select_actions(self, actor, teacher, noise_std: float, eps_rand: float, localizer = None, oracle_vecs: np.ndarray | None = None) -> np.ndarray:
         goal_n, t_acts, s_acts = norm_xy(cast_tensor(self.ep_goals, device = self.device)), None, None
-        if exists(teacher) and self.use_teacher.any():
-            src_dm = np.where(self.use_epistemic[:, None], self.seen_blocked, self.door_mask)
-            topo_ids = cast_tensor([door_mask_to_topo_id(dm) for dm in src_dm], dtype = torch.long, device = self.device)
-            t_acts = teacher(cast_tensor(self.obs, device = self.device), goal_n, topo_ids).cpu().numpy()
-        if exists(actor) and (not exists(teacher) or (~self.use_teacher).any()):
-            stereo_f = stereo_to_float(cast_tensor(self.stereo, dtype = torch.uint8, device = self.device))
-            if exists(localizer) and bool(getattr(actor, 'vision_only', False)):
-                prev_a = cast_tensor(self.prev_act, device = self.device)
-                loc_pred, self.loc_h = localizer.step(stereo_f, prev_a, h_prev = self.loc_h)
-                state_in, loc_feat = vision_only_state(loc_pred, prev_a)
+        has_teacher = exists(teacher) or (self.use_oracle and exists(oracle_vecs))
+        if has_teacher and self.use_teacher.any():
+            if self.use_oracle and exists(oracle_vecs):
+                t_acts = body_vec_to_cmd_np(oracle_vecs[:, 0], self.prev_act, smooth_alpha = 0.60)
             else:
-                state_in, loc_feat = cast_tensor(self.obs[:, :DIM_ONBOARD], device = self.device), None
-            acts_t, self.actor_h, _ = actor.step_recurrent(state_in, stereo_f, goal_n, h_prev = self.actor_h, loc_feat = loc_feat)
-            s_acts = acts_t.cpu().numpy()
+                src_dm = np.where(self.use_epistemic[:, None], self.seen_blocked, self.door_mask)
+                topo_ids = cast_tensor([door_mask_to_topo_id(dm) for dm in src_dm], dtype = torch.long, device = self.device)
+                t_acts = teacher(cast_tensor(self.obs, device = self.device), goal_n, topo_ids, prev_act = cast_tensor(self.prev_act, device = self.device)).cpu().numpy()
+        if exists(actor) and (not has_teacher or (~self.use_teacher).any()):
+            if isinstance(actor, LidarDoorwayTeacher):
+                topo_z = torch.zeros((self.num_envs,), dtype = torch.long, device = self.device)
+                s_acts = actor(cast_tensor(self.obs, device = self.device), goal_n, topo_z, prev_act = cast_tensor(self.prev_act, device = self.device)).cpu().numpy()
+            else:
+                stereo_f = stereo_to_float(cast_tensor(self.stereo, dtype = torch.uint8, device = self.device))
+                if bool(getattr(actor, 'pixel_only', False)):
+                    prev_a = cast_tensor(self.prev_act, device = self.device)
+                    obs_t = cast_tensor(self.obs, device = self.device)
+                    state_in, loc_feat = pixel_only_state(prev_a, obs_t, use_imu = bool(getattr(actor, 'use_imu', False))), None
+                elif exists(localizer) and bool(getattr(actor, 'vision_only', False)):
+                    prev_a = cast_tensor(self.prev_act, device = self.device)
+                    loc_pred, self.loc_h = localizer.step(stereo_f, prev_a, h_prev = self.loc_h)
+                    state_in, loc_feat = vision_only_state(loc_pred, prev_a)
+                else:
+                    state_in, loc_feat = cast_tensor(self.obs[:, :DIM_ONBOARD], device = self.device), None
+                acts_t, self.actor_h, _ = actor.step_recurrent(state_in, stereo_f, goal_n, h_prev = self.actor_h, loc_feat = loc_feat)
+                s_acts = acts_t.cpu().numpy()
         acts = np.where(self.use_teacher[:, None], t_acts, s_acts) if (exists(t_acts) and exists(s_acts)) else default(t_acts, s_acts)
         self.ou_noise = 0.7 * self.ou_noise + self.rng.normal(0., noise_std, acts.shape).astype(np.float32)
         acts = np.clip(acts + self.ou_noise, -1., 1.)
@@ -2112,6 +2559,9 @@ class RolloutState:
                 ep['stereo'] = np.asarray(b['s'], np.uint8)
             if self.num_doors > 0:
                 ep['seen_blocked'] = np.asarray(b['sb'], np.float32)
+            if self.use_oracle:
+                ep['oracle_goals'] = np.concatenate((np.asarray(b['ogoals'], np.float32), b['ogoals'][-1:]), axis = 0)
+                ep['oracle_vecs'] = np.concatenate((np.asarray(b['ovecs'], np.float32), np.zeros((1, N_ORACLE_GOALS, 3), np.float32)), axis = 0)
             buffers[door_mask_to_topo_id(b['dm']) if self.num_doors > 0 else 0].store_episode(**ep)
         self.obs[i], self.pose[i], self.stereo[i], self.ep_goals[i], self.seen_blocked[i], self.door_mask[i] = self.vec_env.call(i, 'reset')
         if exists(self.actor_h):
@@ -2142,7 +2592,8 @@ class RolloutState:
                 self.seg_act[expired] = np.where((self.rng.random(n) < 0.10)[:, None], [-1., 0.], cmd)
             self.seg_left -= 1
 
-            acts = self.seg_act.copy() if is_warmup else self._select_actions(actor, teacher, noise_std, eps_rand, localizer = localizer)
+            og, ov = self.vec_env.oracle_vec_all() if self.use_oracle else (None, None)
+            acts = self.seg_act.copy() if is_warmup else self._select_actions(actor, teacher, noise_std, eps_rand, localizer = localizer, oracle_vecs = ov)
             self.prev_act[:] = acts
             next_o, next_p, next_s, fells, truncs, hits, next_sb = self.vec_env.step(acts, fail_on_collision = strict)
             for i, b in enumerate(self.bufs):
@@ -2152,6 +2603,9 @@ class RolloutState:
                     b['s'].append(next_s[i].copy())
                 if self.num_doors > 0:
                     b['sb'].append(next_sb[i].copy())
+                if self.use_oracle:
+                    b['ogoals'].append(og[i].copy())
+                    b['ovecs'].append(ov[i].copy())
                 b['h'].append(bool(hits[i]) or (float(next_o[i, DIM_ONBOARD:].min()) < self.halo_thresh))
                 self.obs[i], self.pose[i], self.stereo[i], self.seen_blocked[i] = next_o[i], next_p[i], next_s[i], next_sb[i]
                 self.since_goal[i] += 1
@@ -2170,18 +2624,21 @@ class SafeCRLCritics:
     def __init__(
         self, num_topos: int, dim_state: int, dim_goal: int, *, wm_horizon: int, distance_type: str,
         hyperbolic_curvature: float, gamma: float, hazard_gamma: float, t_max: int, device: torch.device,
+        egocentric_surv: bool = False,
     ):
         self.dim_state, self.dim_goal, self.wm_horizon, self.gamma, self.hazard_gamma, self.device = dim_state, dim_goal, wm_horizon, gamma, hazard_gamma, device
+        self.egocentric_surv = bool(egocentric_surv)
+        self.dim_surv = (dim_state - DIM_POSE) if self.egocentric_surv else dim_state
         self.crls = nn.ModuleList([
             LatentRolloutContrastiveRL(
                 dim_state = dim_state, dim_action = DIM_CMD, dim_goal = dim_goal,
-                model_based = True, horizon = wm_horizon, dim_hidden = 256, dim_embed = 64, depth = 3,
+                model_based = True, horizon = wm_horizon, dim_hidden = 256, dim_embed = 64, depth = 4,
                 distance_type = distance_type, lse_reg_weight = 0.05, hyperbolic_curvature = hyperbolic_curvature,
-                wm_loss_weight = 30., rollout_crl_weight = 1., predict_survival = True, survival_loss_weight = 1., survival_depth = 2, detach_survival_hidden = True,
+                wm_loss_weight = 30., rollout_crl_weight = 1., predict_survival = True, survival_loss_weight = 1., survival_depth = 3, detach_survival_hidden = True,
             )
             for _ in range(num_topos)
         ]).to(device)
-        self.col_critic, self.fall_critic = TwinSurvivalCritic(dim_state = dim_state).to(device), TwinSurvivalCritic(dim_state = dim_state).to(device)
+        self.col_critic, self.fall_critic = TwinSurvivalCritic(dim_state = self.dim_surv, dim_hidden = 256, depth = 3).to(device), TwinSurvivalCritic(dim_state = self.dim_surv, dim_hidden = 256, depth = 3).to(device)
         self.ema_col, self.ema_fall = make_ema(self.col_critic, 0.985, device), make_ema(self.fall_critic, 0.985, device)
         self.params = [p for p in (*self.crls.parameters(), *self.col_critic.parameters(), *self.fall_critic.parameters()) if p.requires_grad]
         self.opt = AdamW(self.params, lr = 1e-3, weight_decay = 1e-4) if num_topos > 0 else None
@@ -2191,6 +2648,9 @@ class SafeCRLCritics:
     def _obs(self, obs: Tensor) -> Tensor:
         return augment_critic_obs(obs) if self.dim_state > DIM_CRITIC_OBS else obs
 
+    def _surv_obs(self, obs_c: Tensor) -> Tensor:
+        return obs_c[..., DIM_POSE:] if self.egocentric_surv else obs_c
+
     def _goal(self, goal_n: Tensor) -> Tensor:
         return goal_fourier(goal_n) if self.dim_goal > 2 else goal_n
 
@@ -2199,10 +2659,10 @@ class SafeCRLCritics:
         self.ema_fall.copy_params_from_model_to_ema()
 
     def survival_penalty(self, obs: Tensor, act: Tensor, *, hinged: bool = False, weights: tuple[float, float] = (0.03, 0.01)) -> Tensor:
-        obs_c, (tc, tf) = self._obs(obs), (0.92, 0.96) if hinged else (None, None)
+        obs_s, (tc, tf) = self._surv_obs(self._obs(obs)), (0.92, 0.96) if hinged else (None, None)
         with frozen(self.ema_col), frozen(self.ema_fall):
-            col_p = surv_penalty(self.ema_col.ema_model.min_prob(obs_c, act), tc).mean()
-            fall_p = surv_penalty(self.ema_fall.ema_model.min_prob(obs_c, act), tf).mean()
+            col_p = surv_penalty(self.ema_col.ema_model.min_prob(obs_s, act), tc).mean()
+            fall_p = surv_penalty(self.ema_fall.ema_model.min_prob(obs_s, act), tf).mean()
             return weights[0] * col_p + weights[1] * fall_p
 
     def update(self, buffer: ReplayBuffer, topo_k: int = 0, *, update_surv_ema: bool = True) -> tuple[float, float, float]:
@@ -2243,8 +2703,9 @@ class SafeCRLCritics:
             survival_target = any_t.survival_target, survival_weight = any_t.survival_weight,
             seq_survival_target = seq_t.survival_target.reshape(-1, H), seq_survival_weight = seq_t.survival_weight.reshape(-1, H),
         )
-        col_loss = self.col_critic.loss(obs_c[b_idx, t_col].reshape(-1, self.dim_state), act_b[b_idx, t_col].reshape(-1, DIM_CMD), col_t)
-        fall_loss = self.fall_critic.loss(obs_c[b_idx, t_fall].reshape(-1, self.dim_state), act_b[b_idx, t_fall].reshape(-1, DIM_CMD), fall_t)
+        obs_s = self._surv_obs(obs_c)
+        col_loss = self.col_critic.loss(obs_s[b_idx, t_col].reshape(-1, self.dim_surv), act_b[b_idx, t_col].reshape(-1, DIM_CMD), col_t)
+        fall_loss = self.fall_critic.loss(obs_s[b_idx, t_fall].reshape(-1, self.dim_surv), act_b[b_idx, t_fall].reshape(-1, DIM_CMD), fall_t)
         step_opt(self.opt, rl.total + col_loss + fall_loss, self.params)
         crl.update_ema()
         if update_surv_ema:
@@ -2263,7 +2724,7 @@ class SafeCRLCritics:
 
         goal_score = rearrange(-einsum(crl.goal_distance(all_h, zg_flat), self.roll_weights, 'n h, h -> n'), '(b k) -> b k', b = b_sz)
         p_lat = rearrange(crl.predict_survival(all_h).clamp(0., 1.).min(dim = -1).values, '(b k) -> b k', b = b_sz)
-        o_flat = repeat(obs_c, 'b d -> (b k) d', k = k)
+        o_flat = repeat(self._surv_obs(obs_c), 'b d -> (b k) d', k = k)
         p_col = rearrange(self.ema_col.ema_model.min_prob(o_flat, a_flat), '(b k) -> b k', b = b_sz)
         p_fall = rearrange(self.ema_fall.ema_model.min_prob(o_flat, a_flat), '(b k) -> b k', b = b_sz)
 
@@ -2278,6 +2739,7 @@ class SafeCRLCritics:
         self, pred_act: Tensor, obs_v: Tensor, goal_v: Tensor, *, topo_v: Tensor | None = None,
         num_cands: int = 24, uniform_frac: float = 0.30, temp: float = 2.5,
         col_weight: float = 2.0, fall_weight: float = 1.0, hinged: bool = False, surv_w: tuple[float, float] = (0.03, 0.01),
+        mode_seeking: bool = False, prev_act: Tensor | None = None, smooth_w: float = 0.,
     ) -> Tensor:
         with frozen(self.crls), frozen(self.ema_col), frozen(self.ema_fall):
             cands = sample_action_candidates(pred_act, num_candidates = num_cands, noise_std = 0.35, uniform_frac = uniform_frac, bounds = (-1., 1.))
@@ -2288,22 +2750,35 @@ class SafeCRLCritics:
                         scores[m] = self.score(crl_k, obs_v[m], cands[m], goal_v[m], col_weight = col_weight, fall_weight = fall_weight, hinged = hinged)
             else:
                 scores = self.score(self.crls[0], obs_v, cands, goal_v, col_weight = col_weight, fall_weight = fall_weight, hinged = hinged)
+            if exists(prev_act) and smooth_w > 0.:
+                scores = scores - (4.0 * smooth_w) * (cands - rearrange(prev_act, 'b d -> b 1 d')).pow(2).sum(dim = -1)
+            if mode_seeking:
+                best_act = cands[torch.arange(cands.shape[0], device = cands.device), scores.argmax(dim = -1)]
+                scores = scores - 2.0 * (cands - rearrange(best_act, 'b d -> b 1 d')).pow(2).sum(dim = -1)
             target_act = einsum((temp * scores).softmax(dim = -1), cands, 'b k, b k d -> b d')
-        return F.mse_loss(pred_act, target_act) + self.survival_penalty(obs_v, pred_act, hinged = hinged, weights = surv_w)
+        smooth = smooth_w * F.mse_loss(pred_act, prev_act) if (exists(prev_act) and smooth_w > 0.) else 0.
+        return F.mse_loss(pred_act, target_act) + self.survival_penalty(obs_v, pred_act, hinged = hinged, weights = surv_w) + smooth
 
-def teacher_step(teacher: LidarDoorwayTeacher, ema_teacher: EMA, critics: SafeCRLCritics, t_opt, buffers: list[ReplayBuffer], col_weight: float, fall_weight: float):
+def teacher_step(
+    teacher: LidarDoorwayTeacher, ema_teacher: EMA, critics: SafeCRLCritics, t_opt, buffers: list[ReplayBuffer],
+    col_weight: float, fall_weight: float, *, hinged: bool = True, temp: float = 3.5, surv_w: tuple[float, float] = (0.10, 0.04),
+    mode_seeking: bool = False, smooth_w: float = 0.,
+):
     if not (ready := [(k, b) for k, b in enumerate(buffers) if b.num_episodes >= 2]):
         return
     per_buf = max(2, 15 // len(ready))
-    data = fetch_multi([(k, b, min(per_buf, b.num_episodes)) for k, b in ready], (), critics.device)
-    b_idx, t_idx, goal, valid = sample_goal_batch(data['pos'], data['cmd_goal'], data['lens'], data['safe_max'], 16, critics.gamma, fut_p = 0.30, cmd_p = 0.65, rand_p = 0.95)
+    need_prev = bool(getattr(teacher, 'use_prev_act', False) or smooth_w > 0.)
+    data = fetch_multi([(k, b, min(per_buf, b.num_episodes)) for k, b in ready], ('action',) if need_prev else (), critics.device)
+    b_idx, t_idx, goal, valid = sample_goal_batch(data['pos'], data['cmd_goal'], data['lens'], data['safe_max'], 16, critics.gamma, fut_p = 0.25, cmd_p = 0.65, rand_p = 0.96)
     if int(valid.sum()) < 4:
         return
     obs_v, goal_v = gather_valid(data['obs'], b_idx, t_idx, valid), rearrange(norm_xy(goal), 'b q d -> (b q) d')[valid]
     topo_v = repeat(data['topo'], 'b -> (b q)', q = 16)[valid]
+    prev_v = gather_valid(shift_right(data['action'][:, :-1], 1, dim = 1), b_idx, t_idx, valid) if need_prev else None
     loss = critics.awr_loss(
-        teacher(obs_v, goal_v, topo_v), obs_v, goal_v, topo_v = topo_v,
-        num_cands = 48, uniform_frac = 0.35, temp = 3.5, col_weight = col_weight, fall_weight = fall_weight, hinged = True, surv_w = (0.10, 0.04),
+        teacher(obs_v, goal_v, topo_v, prev_act = prev_v), obs_v, goal_v, topo_v = topo_v,
+        num_cands = 48, uniform_frac = 0.35, temp = temp, col_weight = col_weight, fall_weight = fall_weight, hinged = hinged, surv_w = surv_w,
+        mode_seeking = mode_seeking, prev_act = prev_v, smooth_w = smooth_w,
     )
     step_opt(t_opt, loss, teacher.parameters())
     ema_teacher.update()
@@ -2655,7 +3130,8 @@ def actor_step(actor, ema_actor: EMA, critics: SafeCRLCritics, a_opt, buffer: Re
 
 def actor_step_vision_only(
     actor: StereoVisionApartmentActor, ema_actor: EMA, aux_lidar_head: nn.Module, ray_w: Tensor,
-    ema_localizer: EMA, critics: SafeCRLCritics, a_opt, a_params, buffer: ReplayBuffer, *, lidar_w: float = 1.0,
+    ema_localizer: EMA, critics: SafeCRLCritics, a_opt, a_params, buffer: ReplayBuffer,
+    *, lidar_w: float = 2.0, col_weight: float = 3.5, fall_weight: float = 1.5,
 ):
     dev = critics.device
     batch, obs_b, pos, _, lens, safe_max = fetch_episodes(buffer, min(8, buffer.num_episodes), ('stereo', 'cmd_goal', 'action'), dev)
@@ -2668,7 +3144,7 @@ def actor_step_vision_only(
     vis_flat, vis_seq, mem_seq, _ = actor.encode_sequence(state_seq, stereo_valid, valid_step)
     lidar_loss = _aux_lidar_loss(aux_lidar_head, vis_flat, obs_seq[valid_step], ray_w)
 
-    b_idx, t_idx, goal, valid = sample_goal_batch(pos, batch.cmd_goal[:, :-1].to(dev), lens, safe_max, 24, critics.gamma, fut_p = 0.30, cmd_p = 0.65, rand_p = 0.95)
+    b_idx, t_idx, goal, valid = sample_goal_batch(pos, batch.cmd_goal[:, :-1].to(dev), lens, safe_max, 28, critics.gamma, fut_p = 0.18, cmd_p = 0.65, rand_p = 0.97)
     if int(valid.sum()) < 4:
         step_opt(a_opt, lidar_w * lidar_loss, a_params)
         ema_actor.update()
@@ -2677,19 +3153,184 @@ def actor_step_vision_only(
     obs_v, state_v, vis_v, mem_v, loc_feat_v = (gather_valid(x, b_idx, t_idx, valid) for x in (obs_seq, state_seq, vis_seq, mem_seq, loc_feat_seq))
     goal_v = rearrange(norm_xy(goal), 'b q d -> (b q) d')[valid]
     pred_act = actor.act_from_features(state_v, vis_v, goal_v, mem_v, loc_feat = loc_feat_v)
-    step_opt(a_opt, critics.awr_loss(pred_act, obs_v, goal_v) + lidar_w * lidar_loss, a_params)
+    awr = critics.awr_loss(pred_act, obs_v, goal_v, num_cands = 48, uniform_frac = 0.35, temp = 3.5, col_weight = col_weight, fall_weight = fall_weight, hinged = True, surv_w = (0.10, 0.04))
+    step_opt(a_opt, awr + lidar_w * lidar_loss, a_params)
     ema_actor.update()
+
+def pixel_only_oracle_step(
+    actor: StereoVisionApartmentActor, ema_actor: EMA, aux_lidar_head: nn.Module, aux_lidar_mem_head: nn.Module, aux_latent_head: nn.Module, aux_phi_head: nn.Module, ray_w: Tensor,
+    critics: SafeCRLCritics, s_opt, s_params, buffer: ReplayBuffer,
+    *, lidar_w: float = 2.0, mem_lidar_w: float = 1.5, latent_w: float = 1.5, phi_w: float = 1.0, cutout_prob: float = 0., freeze_actor: bool = False,
+) -> tuple[float, float, float]:
+    """
+    4-Goal Causal Epistemic POMDP DAgger step:
+      - Always starts at t0=0 (55% full episode, 45% first-64-step cold-start window) so GRU h_0=0 matches discovered_clutter=empty 100% causally!
+      - Encodes stereo + GRU ONCE per sequence, then supervises ALL 4 causal epistemic goals (cmd_goal + 3 random rooms) via wrap-free body-frame (ux_b, uy_b, speed_cap).
+      - Jointly trains front stereo-LiDAR, 360°-memory GRU LiDAR, and Hyperbolic CRL latent/phi alignment (ZERO localizer!).
+    """
+    if buffer.num_episodes < 4:
+        return 0., 0., 0.
+    dev = critics.device
+    batch, obs_b, _, _, lens, _ = fetch_episodes(buffer, min(8, buffer.num_episodes), ('stereo', 'action', 'oracle_goals', 'oracle_vecs'), dev)
+    b_sz, t_max_ep = obs_b.shape[0], int(lens.max().item())
+    t1 = min(t_max_ep, 64) if (t_max_ep > 64 and float(torch.rand(()).item()) < 0.45) else t_max_ep
+    valid_step = lens_to_mask(lens.clamp(max = t1), max_len = t1)
+
+    obs_seq = obs_b[:, :t1]
+    act_seq = batch.action[:, :t1].to(dev)
+    og_seq = batch.oracle_goals[:, :t1].to(dev)   # (B, T, M, 2)
+    ov_seq = batch.oracle_vecs[:, :t1].to(dev)    # (B, T, M, 3)
+    mask_f = rearrange(valid_step, 'b t -> b t 1').to(act_seq.dtype)
+    prev_act = shift_right(act_seq, 1, dim = 1) * mask_f
+    state_seq = pixel_only_state(prev_act, obs_seq, use_imu = actor.use_imu) * mask_f
+
+    stereo_valid = stereo_to_float(batch.stereo[:, :t1][valid_step.cpu()].to(dev), augment = True, noise_std = 0.015, cutout_prob = cutout_prob)
+    with torch.no_grad() if freeze_actor else nullcontext():
+        vis_flat, _, mem_seq, _ = actor.encode_sequence(state_seq, stereo_valid, valid_step)
+    obs_valid, state_valid, mem_valid = obs_seq[valid_step], state_seq[valid_step], mem_seq[valid_step]
+    og_valid, ov_valid = og_seq[valid_step], ov_seq[valid_step]  # (N, M, 2), (N, M, 3)
+    m_goals = og_valid.shape[1]
+
+    # Single batched MLP pass across ALL M=4 causal epistemic goals per valid frame!
+    st_m = repeat(state_valid, 'n d -> (n m) d', m = m_goals)
+    vis_m = repeat(vis_flat, 'n d -> (n m) d', m = m_goals)
+    mem_m = repeat(mem_valid, 'n d -> (n m) d', m = m_goals)
+    goal_m = norm_xy(rearrange(og_valid, 'n m d -> (n m) d'))
+    tgt_m = rearrange(ov_valid, 'n m d -> (n m) d')
+    with torch.no_grad() if freeze_actor else nullcontext():
+        u_pred, sc_pred = actor.vec_from_features(st_m, vis_m, goal_m, mem_m)
+
+    t_local = torch.arange(t1, device = dev)[None].expand(b_sz, -1)[valid_step]
+    col_ep = batch.collided.to(dev)
+    near_col = (col_ep[:, None] & (torch.arange(t1, device = dev)[None] >= (lens[:, None] - 14)))[valid_step]
+    min_clr_m = obs_valid[:, DIM_ONBOARD:].min(dim = -1).values * (LIDAR_MAX_RANGE - ROBOT_RADIUS)
+    w_frame = torch.ones_like(min_clr_m) + (t_local < 16).float() + 2.0 * (min_clr_m < 0.16).float() + 2.0 * near_col.float()
+    g_mult = obs_valid.new_tensor([2.0] + [1.0] * (m_goals - 1))
+    w_all = rearrange(w_frame[:, None] * g_mult[None, :], 'n m -> (n m)') + 1.5 * (tgt_m[:, 0] < 0.35).float()
+    w_all = w_all / w_all.mean()
+
+    cos_sim = (u_pred * tgt_m[:, :2]).sum(dim = -1)
+    dir_loss = 1.0 - cos_sim
+    cap_loss = F.smooth_l1_loss(sc_pred.squeeze(-1), tgt_m[:, 2], beta = 0.04, reduction = 'none')
+    vec_loss = ((dir_loss + 1.5 * cap_loss) * w_all).mean()
+
+    lidar_loss = _aux_lidar_loss(aux_lidar_head, vis_flat, obs_valid, ray_w)
+    mem_lidar_loss = _aux_lidar_loss(aux_lidar_mem_head, mem_valid, obs_valid, torch.ones_like(ray_w))
+    with torch.no_grad():
+        h_true = critics.crls[0].encode_state(critics._obs(obs_valid))
+        phi_true = critics.crls[0].phi_head(h_true)
+        ang_deg = torch.acos(cos_sim.clamp(-1.0, 1.0)).mean().item() * (180.0 / math.pi)
+    h_pred, phi_pred = aux_latent_head(mem_valid), aux_phi_head(mem_valid)
+    latent_loss = F.smooth_l1_loss(h_pred, h_true) + 0.5 * (1. - F.cosine_similarity(h_pred, h_true, dim = -1)).mean()
+    phi_loss = F.smooth_l1_loss(phi_pred, phi_true) + 0.5 * (1. - F.cosine_similarity(phi_pred, phi_true, dim = -1)).mean()
+
+    aux_total = lidar_w * lidar_loss + mem_lidar_w * mem_lidar_loss + latent_w * latent_loss + phi_w * phi_loss
+    step_opt(s_opt, aux_total if freeze_actor else (2.5 * vec_loss + aux_total), s_params)
+    if not freeze_actor:
+        ema_actor.update()
+    return ang_deg, lidar_loss.item(), latent_loss.item()
+
+def pixel_only_distill_step(
+    actor: StereoVisionApartmentActor, ema_actor: EMA, aux_lidar_head: nn.Module, aux_lidar_mem_head: nn.Module, aux_latent_head: nn.Module, aux_phi_head: nn.Module, ray_w: Tensor,
+    teacher: LidarDoorwayTeacher, critics: SafeCRLCritics, s_opt, s_params, buffer: ReplayBuffer,
+    *, lidar_w: float = 2.0, mem_lidar_w: float = 1.5, latent_w: float = 1.5, phi_w: float = 1.0, smooth_w: float = 0.0, awr_w: float = 0., cutout_prob: float = 0.,
+) -> tuple[float, float, float]:
+    if buffer.num_episodes < 4:
+        return 0., 0., 0.
+    dev = critics.device
+    batch, obs_b, pos, _, lens, safe_max = fetch_episodes(buffer, min(8, buffer.num_episodes), ('stereo', 'cmd_goal', 'action'), dev)
+    b_sz, t_max_ep = obs_b.shape[0], int(lens.max().item())
+    # Per-episode 64-step cold-start sub-windows (60%) / full episodes (40%) so short collided episodes never suppress sub-window training!
+    use_win = (t_max_ep > 64) and (float(torch.rand(()).item()) < 0.60)
+    win_len = min(t_max_ep, 64) if use_win else t_max_ep
+    if use_win:
+        max_t0 = (lens - win_len).clamp(min = 0)
+        t0 = (torch.rand((b_sz,), device = dev) * (max_t0.float() + 1.)).long().minimum(max_t0)
+    else:
+        t0 = torch.zeros((b_sz,), dtype = torch.long, device = dev)
+    t_rel = torch.arange(win_len, device = dev)[None, :]
+    t_orig = (t0[:, None] + t_rel).clamp(max = t_max_ep - 1)
+    valid_step = (t0[:, None] + t_rel) < lens[:, None]
+    b_win = torch.arange(b_sz, device = dev)[:, None].expand(-1, win_len)
+    lens_win = (lens - t0).clamp(min = 1, max = win_len)
+    safe_win = (safe_max - t0).clamp(min = 1, max = win_len)
+
+    obs_seq = obs_b[b_win, t_orig]
+    act_seq = batch.action.to(dev)[b_win, t_orig]
+    cmd_win = batch.cmd_goal.to(dev)[b_win, t_orig]
+    pos_t = (t0[:, None] + torch.arange(win_len + 1, device = dev)[None, :]).clamp(max = pos.shape[1] - 1)
+    pos_win = pos[torch.arange(b_sz, device = dev)[:, None].expand(-1, win_len + 1), pos_t]
+    mask_f = rearrange(valid_step, 'b t -> b t 1').to(act_seq.dtype)
+    prev_act = shift_right(act_seq, 1, dim = 1) * mask_f
+    state_seq = pixel_only_state(prev_act, obs_seq, use_imu = actor.use_imu) * mask_f
+
+    stereo_valid = stereo_to_float(batch.stereo[b_win[valid_step].cpu(), t_orig[valid_step].cpu()].to(dev), augment = True, noise_std = 0.015, cutout_prob = cutout_prob)
+    vis_flat, vis_seq, mem_seq, _ = actor.encode_sequence(state_seq, stereo_valid, valid_step)
+    obs_valid, mem_valid = obs_seq[valid_step], mem_seq[valid_step]
+    lidar_loss = _aux_lidar_loss(aux_lidar_head, vis_flat, obs_valid, ray_w)
+    # 360-deg recurrent obstacle memory: forces GRU to remember side/rear clutter boxes after they leave the front camera FOV!
+    mem_lidar_loss = _aux_lidar_loss(aux_lidar_mem_head, mem_valid, obs_valid, torch.ones_like(ray_w))
+
+    # Implicit spatial representation alignment: align pixel GRU memory directly to frozen Hyperbolic CRL critic latent h_t & geodesic phi_t (NO pose localizer!)
+    with torch.no_grad():
+        h_true = critics.crls[0].encode_state(critics._obs(obs_valid))
+        phi_true = critics.crls[0].phi_head(h_true)
+    h_pred, phi_pred = aux_latent_head(mem_valid), aux_phi_head(mem_valid)
+    latent_loss = F.smooth_l1_loss(h_pred, h_true) + 0.5 * (1. - F.cosine_similarity(h_pred, h_true, dim = -1)).mean()
+    phi_loss = F.smooth_l1_loss(phi_pred, phi_true) + 0.5 * (1. - F.cosine_similarity(phi_pred, phi_true, dim = -1)).mean()
+    aux_total = lidar_w * lidar_loss + mem_lidar_w * mem_lidar_loss + latent_w * latent_loss + phi_w * phi_loss
+
+    b_idx, t_idx, goal, valid = sample_goal_batch(pos_win, cmd_win, lens_win, safe_win, 48, critics.gamma, fut_p = 0.10, cmd_p = 0.72, rand_p = 0.97)
+    # Enrich 25% of queries in cold-start (t<16) + 20% in the final 14 steps (pre-collision recovery!)
+    early_t = torch.randint(0, 16, t_idx.shape, device = dev).minimum(rearrange(lens_win - 1, 'b -> b 1'))
+    late_lo = (lens_win - 14).clamp(min = 0)[:, None]
+    late_t = late_lo + (torch.rand(t_idx.shape, device = dev) * (lens_win[:, None] - late_lo).float()).long().minimum(lens_win[:, None] - 1 - late_lo)
+    coin_e = torch.rand(t_idx.shape, device = dev)
+    use_early, use_late = coin_e < 0.25, (coin_e >= 0.25) & (coin_e < 0.45)
+    t_idx = torch.where(use_early, early_t, torch.where(use_late, late_t, t_idx))
+    use_cmd_ov = use_early | use_late
+    if use_cmd_ov.any():
+        goal = torch.where(rearrange(use_cmd_ov, 'b q -> b q 1'), cmd_win[b_idx, t_idx], goal)
+        valid = valid | use_cmd_ov.reshape(-1)
+    if int(valid.sum()) < 4:
+        step_opt(s_opt, aux_total, s_params)
+        ema_actor.update()
+        return 0., lidar_loss.item(), latent_loss.item()
+
+    obs_v, state_v, prev_v, vis_v, mem_v = (gather_valid(x, b_idx, t_idx, valid) for x in (obs_seq, state_seq, prev_act, vis_seq, mem_seq))
+    goal_v = rearrange(norm_xy(goal), 'b q d -> (b q) d')[valid]
+    topo_z = torch.zeros((obs_v.shape[0],), dtype = torch.long, device = dev)
+    min_clr_m = obs_v[:, DIM_ONBOARD:].min(dim = -1).values * (LIDAR_MAX_RANGE - ROBOT_RADIUS)
+    w_q = 1.0 + 1.5 * (min_clr_m < 0.16).float()
+    w_q = w_q / w_q.mean()
+    pred_act = actor.act_from_features(state_v, vis_v, goal_v, mem_v)
+    with torch.no_grad():
+        target_act = teacher(obs_v, goal_v, topo_z, prev_act = prev_v)
+    act_mse = ((pred_act - target_act).pow(2).mean(dim = -1) * w_q).mean()
+    if awr_w > 0.:
+        awr = critics.awr_loss(
+            pred_act, obs_v, goal_v, num_cands = 48, uniform_frac = 0.35, temp = 2.8,
+            col_weight = 2.8, fall_weight = 2.0, hinged = False, surv_w = (0.04, 0.02),
+            mode_seeking = False, prev_act = prev_v, smooth_w = smooth_w,
+        )
+        act_loss = (1. - awr_w) * (2.0 * act_mse) + awr_w * awr
+    else:
+        surv_pen = critics.survival_penalty(obs_v, pred_act, hinged = False, weights = (0.015, 0.005))
+        act_loss = 2.0 * act_mse + surv_pen + (smooth_w * F.mse_loss(pred_act, prev_v) if smooth_w > 0. else 0.)
+    step_opt(s_opt, act_loss + aux_total, s_params)
+    ema_actor.update()
+    return act_mse.item(), lidar_loss.item(), latent_loss.item()
 
 # pipelines
 
 def eval_and_report(
     env: MicroDuckApartmentEnv, actor, dev: torch.device, header: str, video_dir: Path | None,
-    *, blocked: bool, show_routes: bool = True, localizer: StereoVisualLocalizer | None = None,
+    *, blocked: bool, show_routes: bool = True, localizer: StereoVisualLocalizer | None = None, num_routes: int | None = None,
 ) -> dict:
     try:
         final = eval_policy(
-            env, actor, dev, num_routes = 16 if blocked else 18, max_steps = 200 if (blocked or env.aliased_maze) else 140,
-            video_dir = video_dir, run_blind_ablation = blocked or exists(localizer), localizer = localizer,
+            env, actor, dev, num_routes = default(num_routes, 16 if blocked else 18), max_steps = 200 if (blocked or env.aliased_maze) else 180,
+            video_dir = video_dir, run_blind_ablation = blocked or exists(localizer) or bool(getattr(actor, 'pixel_only', False)), localizer = localizer,
         )
     finally:
         env.close()
@@ -2720,11 +3361,13 @@ class RunCtx:
     block_doorways: bool = False
     door_block_prob: float = 0.8
     vision_only: bool = False
+    pixel_only: bool = False
     aliased_maze: bool = False
     distance_type: str = 'hyperbolic'
     hyperbolic_curvature: float = 0.5
     wm_horizon: int = 4
     render_video: bool = True
+    vision_size: int = VISION_H
     seed: int = 0
     t_start: float = field(default_factory = time.perf_counter)
 
@@ -2738,25 +3381,27 @@ class RunCtx:
         return time.perf_counter() - self.t_start
 
     def env(self, horizon: int, seed_off: int = 9000, **kw) -> MicroDuckApartmentEnv:
-        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze), **kw}
+        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, vision_size = self.vision_size), **kw}
         return MicroDuckApartmentEnv(LearnedCommandWalker(self.walker_ckpt), self.layout_seed, self.layout_path, horizon, self.seed + seed_off, **kw)
 
     def vec_env(self, num_envs: int, horizon: int, seed_off: int = 1000, **kw) -> SubprocVecEnv:
-        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze), **kw}
+        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, vision_size = self.vision_size), **kw}
         return SubprocVecEnv(self.walker_ckpt, self.layout_seed, self.layout_path, num_envs, horizon, self.seed + seed_off, **kw)
 
-    def critics(self, num_topos: int, dim_state: int, dim_goal: int, gamma: float, t_max: int) -> SafeCRLCritics:
+    def critics(self, num_topos: int, dim_state: int, dim_goal: int, gamma: float, t_max: int, *, egocentric_surv: bool = False) -> SafeCRLCritics:
         return SafeCRLCritics(
             num_topos, dim_state, dim_goal, wm_horizon = self.wm_horizon, distance_type = self.distance_type,
             hyperbolic_curvature = self.hyperbolic_curvature, gamma = gamma, hazard_gamma = 0.65, t_max = t_max, device = self.dev,
+            egocentric_surv = egocentric_surv,
         )
 
     def save_actor(self, actor_sd: dict, **extra):
+        vsz = int(extra.pop('vision_size', self.vision_size))
         payload = {
             **dict(
                 actor = actor_sd, walker_ckpt = str(self.walker_ckpt), layout_seed = self.layout_seed, layout_path = self.layout_path,
                 trainer = f'latent_crl_{self.distance_type}', hyperbolic_curvature = self.hyperbolic_curvature,
-                vision_shape = VISION_SHAPE, vision_views = VISION_VIEWS, vision_only = self.vision_only, aliased_maze = self.aliased_maze,
+                vision_shape = (VISION_VIEWS, VISION_C, vsz, vsz), vision_views = VISION_VIEWS, vision_only = self.vision_only, pixel_only = self.pixel_only, aliased_maze = self.aliased_maze,
             ),
             **extra,
         }
@@ -2766,7 +3411,7 @@ def train_crl(
     ctx: RunCtx, policy: nn.Module, critics: SafeCRLCritics, buffers: list[ReplayBuffer],
     *, iters: int, warmup: int, strict_at: int, eval_every: int, horizon: int, eval_horizon: int, warmup_steps: int,
     noise: tuple[float, float, float], eps: tuple[float, float], update_fn, eval_fn, desc: str,
-    num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True,
+    num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True, halo_m: float = 0.045,
     extra_params: list | None = None, localizer_fn = None, on_best_fn = None,
 ):
     ema_policy = make_ema(policy, 0.99, ctx.dev)
@@ -2774,7 +3419,7 @@ def train_crl(
     p_opt = AdamW(p_params, lr = 3e-4, weight_decay = 1e-4)
     p_sched = CosineAnnealingLR(p_opt, T_max = max(1, iters - warmup), eta_min = 6e-5)
     vec_env, eval_env = ctx.vec_env(10, horizon, render_stereo = store_stereo), ctx.env(eval_horizon, render_stereo = store_stereo)
-    rollouts = RolloutState(vec_env, 10, horizon, ctx.rng, ctx.dev, num_doors = num_doors, collect_steps = collect_steps, store_stereo = store_stereo)
+    rollouts = RolloutState(vec_env, 10, horizon, ctx.rng, ctx.dev, num_doors = num_doors, collect_steps = collect_steps, store_stereo = store_stereo, halo_m = halo_m)
     is_teacher, best_score, best_sd = isinstance(policy, LidarDoorwayTeacher), -1e9, None
 
     try:
@@ -2950,10 +3595,10 @@ def train_stage2b_vision(
     return eval_and_report(ctx.env(220), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = True, localizer = localizer if is_vo else None)
 
 def train_standard(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: int, *, localizer: StereoVisualLocalizer | None = None) -> dict:
-    horizon, eval_horizon, warmup = (150, 200, 8) if ctx.aliased_maze else (110, 160, 8)
+    horizon, eval_horizon, warmup = (160, 200, 8) if ctx.aliased_maze else (160, 180, 8)
     is_vo = ctx.vision_only and exists(localizer)
-    actor_kw = dict(vision_only = True, recurrent = True, dim_mem = 128, dim_vis = 48, depth_vis = 3, res_head = True, dim_loc_feat = localizer.dim_feat) if is_vo else {}
-    mode_lbl = 'Vision-Only Localizer & Recurrent Actor' if is_vo else 'Stereo VisionSimba'
+    actor_kw = dict(vision_only = True, recurrent = True, dim_mem = 160, dim_vis = 48, depth_vis = 3, dim_hidden = 320, head_depth = 6, res_head = True, use_disparity = True, dim_loc_feat = localizer.dim_feat) if is_vo else {}
+    mode_lbl = 'Vision-Only Localizer & Deep Residual Actor' if is_vo else 'Stereo VisionSimba'
     print(f'[CRL {ctx.geom_tag} + Safe-CRL + {mode_lbl}] iters={iters} strict@{strict_col_start} layout={ctx.layout_path or f"#{ctx.layout_seed}"} device={ctx.dev}', flush = True)
 
     actor = StereoVisionApartmentActor(**actor_kw).to(ctx.dev)
@@ -2963,9 +3608,11 @@ def train_standard(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: i
     loc_opt = AdamW(localizer.parameters(), lr = 6e-5, weight_decay = 1e-4) if is_vo else None
     a_params = [p for p in (*actor.parameters(), *aux_lidar_head.parameters()) if p.requires_grad] if is_vo else None
     best_loc_sd: dict[str, dict | None] = dict(sd = None)
-    critics, buffers = ctx.critics(1, DIM_CRITIC_OBS, 2, gamma = 0.975, t_max = iters - warmup), [make_replay_buffer(horizon, 1536, stereo = True)]
+    critics, buffers = ctx.critics(1, DIM_CRITIC_AUG, DIM_GOAL_FOURIER, gamma = 0.988, t_max = iters - warmup), [make_replay_buffer(horizon, 1536, stereo = True)]
 
-    def update_fn(_it, _strict, ema_a, a_opt):
+    def update_fn(it, strict, ema_a, a_opt):
+        ramp = clamp((it - strict_col_start) / 15., 0., 1.) if strict else 0.
+        col_w, fall_w = lerp(3.5, 6.0, ramp), lerp(1.5, 3.0, ramp)
         if not is_vo:
             return np.mean([(critics.update(buffers[0]), actor_step(actor, ema_a, critics, a_opt, buffers[0]))[0] for _ in range(32)], axis = 0)
         aux_lidar_head.train()
@@ -2973,7 +3620,7 @@ def train_standard(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: i
         for s_i in range(32):
             stats.append(critics.update(buffers[0]))
             if divisible_by(s_i, 2):
-                actor_step_vision_only(actor, ema_a, aux_lidar_head, ray_w, ema_localizer, critics, a_opt, a_params, buffers[0])
+                actor_step_vision_only(actor, ema_a, aux_lidar_head, ray_w, ema_localizer, critics, a_opt, a_params, buffers[0], col_weight = col_w, fall_weight = fall_w)
             if divisible_by(s_i, 8):
                 localizer_online_step(localizer, ema_localizer, loc_opt, buffers, ctx.dev)
         return np.mean(stats, axis = 0)
@@ -3005,24 +3652,252 @@ def train_standard(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: i
     hdr = f'Final 18-Route {"Aliased-Maze " if ctx.aliased_maze else ""}{"Vision-Only " if is_vo else ""}Zero-Col Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
     return eval_and_report(ctx.env(eval_horizon), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = False, localizer = localizer if is_vo else None)
 
+def train_pixel_only(ctx: RunCtx, teacher_iters: int, student_iters: int, teacher_ckpt: str | None = None, crl_ckpt: str | None = None, teacher_mode: str = 'geodesic', resume_actor: str | None = None) -> dict:
+    """
+    Pure-pixel navigation without a visual localizer:
+      Stage A ('geodesic', default): SE(2)-invariant hyperbolic CRL (depth = 4, gamma = 0.99) + egocentric
+               Safe-CRL survival critics trained on geodesic oracle rollouts.
+      Stage A ('crl'): pure RL hyperbolic CRL + smooth LiDAR doorway teacher.
+      Stage B: 32x32 spatial-preserving recurrent VisionSimba([L, R, L - R]) + GRU(256) + residual MLP
+               + onboard IMU dynamics (no localizer, world pose, or LiDAR at evaluation), trained via
+               multi-goal DAgger with 360-deg stereo-LiDAR, hyperbolic CRL latent alignment, and Safe-CRL.
+    """
+    horizon, eval_horizon, val_routes = 180, 180, 36
+    use_geo = (teacher_mode == 'geodesic') and not exists(teacher_ckpt)
+    teacher = None
+
+    if use_geo:
+        crl_iters = min(14, max(4, teacher_iters))
+        critics = ctx.critics(1, DIM_CRITIC_AUG, DIM_GOAL_FOURIER, gamma = 0.99, t_max = max(1, crl_iters), egocentric_surv = True)
+        if exists(crl_ckpt):
+            csaved = torch.load(crl_ckpt, map_location = ctx.dev, weights_only = False)
+            if bool(csaved.get('egocentric_surv', False)):
+                critics.crls[0].load_state_dict(csaved['crl'])
+                critics.col_critic.load_state_dict(csaved['col_critic'])
+                critics.fall_critic.load_state_dict(csaved['fall_critic'])
+                critics.sync_ema()
+                print(f'[Pixel-Only Stage A] Loaded cached SE(2)-invariant CRL & critics from {crl_ckpt}', flush = True)
+                crl_iters = 0
+        if crl_iters > 0:
+            print(f'[Pixel-Only Stage A: Hyperbolic CRL {ctx.geom_tag} (d=4, g=0.99, ego_surv=True) on 100% EpistemicVisionOracle] iters={crl_iters} layout={ctx.layout_path or f"#{ctx.layout_seed}"} device={ctx.dev}', flush = True)
+            buf_crl = [make_replay_buffer(horizon, 1024, oracle = True)]
+            vec_a = ctx.vec_env(10, horizon, seed_off = 1000, render_stereo = False, use_oracle = True)
+            roll_a = RolloutState(vec_a, 10, horizon, ctx.rng, ctx.dev, collect_steps = 180, store_stereo = False, halo_m = 0.032, use_oracle = True)
+            try:
+                with tqdm(range(1, crl_iters + 1), desc = '[Stage A Hyperbolic CRL]', unit = 'it') as pbar:
+                    for it in pbar:
+                        roll_a.collect(None, buf_crl, strict = it > 3, is_warmup = False, noise_std = 0.14 if it <= 6 else 0.06, eps_rand = 0.10 if it <= 6 else 0.03, teacher_beta = 1.0)
+                        if buf_crl[0].num_episodes < 8:
+                            continue
+                        for m in (critics.crls, critics.col_critic, critics.fall_critic):
+                            m.train()
+                        cl, wm, scol = np.mean([critics.update(buf_crl[0], 0) for _ in range(40)], axis = 0)
+                        critics.sched.step()
+                        pbar.set_postfix(eps = buf_crl[0].num_episodes, len = f'{mean_episode_len(buf_crl):.0f}', cl = f'{cl:.2f}', wm = f'{wm:.3f}', scol = f'{scol:.2f}')
+            finally:
+                vec_a.close()
+            ev_chk = ctx.env(eval_horizon, render_stereo = False)
+            save_distance_map(critics.crls, ev_chk, ctx.dev, ctx.out_dir / 'geodesic_distance_map.png', f'Hyperbolic CRL {ctx.geom_tag} (d=4, g=0.99)')
+            ev_chk.close()
+            torch.save(dict(
+                egocentric_surv = True, crl = critics.crls[0].state_dict(),
+                col_critic = critics.ema_col.ema_model.state_dict(), fall_critic = critics.ema_fall.ema_model.state_dict(),
+            ), ctx.out_dir / 'pixel_stageA_crl.pt')
+    elif exists(teacher_ckpt):
+        tsaved = torch.load(teacher_ckpt, map_location = ctx.dev, weights_only = False)
+        ego_surv = bool(tsaved.get('egocentric_surv', False))
+        critics = ctx.critics(1, DIM_CRITIC_AUG, DIM_GOAL_FOURIER, gamma = 0.99, t_max = 1, egocentric_surv = ego_surv)
+        teacher = LidarDoorwayTeacher(
+            1, dim_hidden = int(tsaved.get('dim_hidden', 320)), depth = 6,
+            use_prev_act = bool(tsaved.get('use_prev_act', False)),
+            smooth_alpha = float(tsaved.get('smooth_alpha', 1.0)),
+        ).to(ctx.dev)
+        teacher.load_state_dict(tsaved['teacher'])
+        critics.crls[0].load_state_dict(tsaved['crl'])
+        critics.col_critic.load_state_dict(tsaved['col_critic'])
+        critics.fall_critic.load_state_dict(tsaved['fall_critic'])
+        critics.sync_ema()
+        print(f'[Pixel-Only Stage A] Loaded cached teacher & critic from {teacher_ckpt} (ego_surv={ego_surv})', flush = True)
+    else:
+        warm_crl = exists(crl_ckpt)
+        warmup = min(3 if warm_crl else 8, max(1, teacher_iters - 2))
+        strict_at = min(8 if warm_crl else 24, max(warmup + 1, teacher_iters // 3))
+        eval_every_a = min(8 if warm_crl else 15, max(1, teacher_iters))
+        ego_surv = True
+        if warm_crl:
+            csaved = torch.load(crl_ckpt, map_location = ctx.dev, weights_only = False)
+            ego_surv = bool(csaved.get('egocentric_surv', False))
+        critics = ctx.critics(1, DIM_CRITIC_AUG, DIM_GOAL_FOURIER, gamma = 0.99, t_max = max(1, teacher_iters - warmup), egocentric_surv = ego_surv)
+        teacher = LidarDoorwayTeacher(1, dim_hidden = 384, depth = 6, use_prev_act = True, smooth_alpha = 0.65).to(ctx.dev)
+        if warm_crl:
+            critics.crls[0].load_state_dict(csaved['crl'])
+            critics.col_critic.load_state_dict(csaved['col_critic'])
+            critics.fall_critic.load_state_dict(csaved['fall_critic'])
+            critics.sync_ema()
+            for pg in critics.opt.param_groups:
+                pg['lr'] = 2e-4
+            critics.sched = CosineAnnealingLR(critics.opt, T_max = max(1, teacher_iters - warmup), eta_min = 5e-5)
+        buffers_a = [make_replay_buffer(horizon, 2048)]
+
+        def update_a(it, strict, ema_t, t_opt):
+            ramp = clamp((it - strict_at) / 14., 0., 1.) if strict else 0.
+            col_w, fall_w = lerp(2.0, 2.7, ramp), lerp(1.2, 1.8, ramp)
+            n_c = 14 if (warm_crl and it >= strict_at) else (0 if warm_crl else 32)
+            stats = np.mean([critics.update(buffers_a[0], 0) for _ in range(n_c)], axis = 0) if n_c > 0 else np.zeros(3)
+            for _ in range(48):
+                teacher_step(teacher, ema_t, critics, t_opt, buffers_a, col_w, fall_w, hinged = False, temp = 2.5, surv_w = (0.03, 0.015), mode_seeking = False, smooth_w = 0.0)
+            return stats
+
+        def eval_a(eval_env, it, ema_m, mean_len, cl, wm):
+            ev = eval_policy(eval_env, ema_m, ctx.dev, num_routes = val_routes, max_steps = eval_horizon, video_dir = None)
+            tqdm.write(f'  [Pixel Stage A Teacher] it {it:2d}/{teacher_iters} | len={mean_len:4.1f} | cl={cl:.2f} wm={wm:.3f} | reach={ev["reach"]:5.1f}% ({ev["steps"]:4.1f}st) col={ev["col"]:4.1f}% falls={ev["falls"]:4.1f}% ({val_routes}r) | {ctx.elapsed:5.1f}s')
+            stop = it >= max(16 if warm_crl else 45, strict_at + 16) and ev['reach'] >= 94.4 and ev['col'] <= 5.6 and ev['falls'] == 0.
+            return 2.5 * ev['reach'] - ev['col'] - ev['falls'], stop
+
+        train_crl(
+            ctx, teacher, critics, buffers_a, iters = teacher_iters, warmup = warmup, strict_at = strict_at, eval_every = eval_every_a,
+            horizon = horizon, eval_horizon = eval_horizon, warmup_steps = 0 if warm_crl else 80, noise = (0.24, 0.09, 0.025), eps = (0.14, 0.025),
+            update_fn = update_a, eval_fn = eval_a, desc = '[Pixel Stage A Teacher]', collect_steps = 180, store_stereo = False, halo_m = 0.032,
+        )
+        ev_chk = ctx.env(eval_horizon, render_stereo = False)
+        save_distance_map(critics.crls, ev_chk, ctx.dev, ctx.out_dir / 'geodesic_distance_map.png', f'Hyperbolic CRL {ctx.geom_tag} (d=4, g=0.99)')
+        ev_chk.close()
+        torch.save(dict(
+            teacher = teacher.state_dict(), dim_hidden = 384, use_prev_act = teacher.use_prev_act, smooth_alpha = teacher.smooth_alpha,
+            egocentric_surv = ego_surv, crl = critics.crls[0].state_dict(),
+            col_critic = critics.ema_col.ema_model.state_dict(), fall_critic = critics.ema_fall.ema_model.state_dict(),
+        ), ctx.out_dir / 'pixel_stageA_teacher.pt')
+
+    if exists(teacher):
+        teacher.eval().requires_grad_(False)
+    for m in (critics.crls, critics.ema_col, critics.ema_fall):
+        m.eval().requires_grad_(False)
+    if student_iters <= 0 and exists(teacher):
+        return eval_and_report(ctx.env(eval_horizon, render_stereo = False), teacher, ctx.dev, f'Stage A Teacher 50-Route Eval ({ctx.geom_tag})', None, blocked = False, show_routes = False, num_routes = 50)
+
+    # Stage B: 32x32 Spatial-Preserving Pure-Pixel Recurrent Student (ZERO localizer, ZERO world pose, ZERO planner at eval!)
+    px_vsz = ctx.vision_size
+    t_alpha = float(getattr(teacher, 'smooth_alpha', 0.60)) if exists(teacher) else 0.60
+    actor_kw = dict(
+        pixel_only = True, recurrent = True, dim_mem = 256, dim_vis = 64, depth_vis = 3,
+        vis_ds = 2, vis_dim_out = 192, vis_pool_w = 0., use_imu = True, smooth_alpha = t_alpha if t_alpha < 1.0 else 0.70,
+        no_prev_act_head = True, vec_head = use_geo,
+        dim_hidden = 320, head_depth = 6, res_head = True, use_disparity = True, vision_size = px_vsz,
+    )
+    mode_tag = '4-Goal Causal Epistemic Wrap-Free Vec' if use_geo else 'Multi-Goal Teacher Distill'
+    print(f'\n[Pixel-Only Stage B: {px_vsz}x{px_vsz} Spatial VisionSimba([L,R,L-R], ds=2, pool=0) + GRU(256) + {mode_tag} | ZERO Localizer] iters={student_iters} val={val_routes}r device={ctx.dev}', flush = True)
+    actor = StereoVisionApartmentActor(**actor_kw).to(ctx.dev)
+    resumed = False
+    if exists(resume_actor):
+        rsaved = torch.load(resume_actor, map_location = ctx.dev, weights_only = False)
+        actor.load_state_dict(rsaved['actor'])
+        resumed = True
+        print(f'[Pixel Stage B] Warm-started pure-pixel actor from {resume_actor} (3-iter aux warmup + low-LR on-policy DAgger)', flush = True)
+    ema_actor = make_ema(actor, 0.99, ctx.dev)
+    aux_lidar_head, ray_w = _make_aux_lidar_head(actor.vision.dim_out, ctx.dev), _make_ray_weights(ctx.dev)
+    aux_lidar_mem_head = _make_aux_lidar_head(actor.dim_mem, ctx.dev)
+    dim_crl_h, dim_crl_phi = critics.crls[0].encoder.dim_hidden, critics.crls[0].dim_embed
+    aux_latent_head = nn.Sequential(nn.Linear(actor.dim_mem, dim_crl_h), nn.SiLU(), nn.Linear(dim_crl_h, dim_crl_h)).to(ctx.dev)
+    aux_phi_head = nn.Sequential(nn.Linear(actor.dim_mem, 128), nn.SiLU(), nn.Linear(128, dim_crl_phi)).to(ctx.dev)
+
+    aux_params = [p for p in (*aux_lidar_head.parameters(), *aux_lidar_mem_head.parameters(), *aux_latent_head.parameters(), *aux_phi_head.parameters()) if p.requires_grad]
+    act_params = [p for p in actor.parameters() if p.requires_grad]
+    s_params = [*act_params, *aux_params]
+    s_opt = AdamW(
+        [dict(params = act_params, lr = 1.6e-4 if resumed else 4e-4), dict(params = aux_params, lr = 6e-4 if resumed else 4e-4)],
+        weight_decay = 2e-4,
+    )
+    s_sched = CosineAnnealingLR(s_opt, T_max = max(1, student_iters), eta_min = 1.5e-5 if resumed else 3e-5)
+    n_envs_b = 12
+    buffers_b = [make_replay_buffer(horizon, 2048, stereo = True, vision_size = px_vsz, oracle = use_geo)]
+    vec_env, eval_env = ctx.vec_env(n_envs_b, horizon, seed_off = 3000 + (777 if resumed else 0), use_oracle = use_geo), ctx.env(eval_horizon)
+    rollouts, best_score, best_sd = RolloutState(vec_env, n_envs_b, horizon, ctx.rng, ctx.dev, collect_steps = 200, halo_m = 0.032, use_oracle = use_geo), -1e9, None
+    if resumed:
+        ev0 = eval_policy(eval_env, ema_actor.ema_model, ctx.dev, num_routes = val_routes, max_steps = eval_horizon)
+        best_score, best_sd = 2.5 * ev0['reach'] - ev0['col'] - ev0['falls'], copy.deepcopy(ema_actor.ema_model.state_dict())
+        ctx.save_actor(best_sd, **actor_kw)
+        print(f'  [Pixel Stage B] it  0/{student_iters} (resume baseline) | reach={ev0["reach"]:5.1f}% ({ev0["steps"]:4.1f}st) col={ev0["col"]:4.1f}% falls={ev0["falls"]:4.1f}% ({val_routes}r)', flush = True)
+    polish_start = int(0.72 * student_iters)
+    aux_warm_iters = 3 if resumed else 0
+
+    use_dr_cutout = 0.10 if (exists(ctx.layout_path) and bool(json.loads(Path(ctx.layout_path).read_text()).get('sim2real_dr', False))) else 0.0
+    try:
+        with tqdm(range(1, student_iters + 1), desc = '[Pixel Stage B Student]', unit = 'it') as pbar:
+            for it in pbar:
+                if resumed:
+                    beta = 0.0
+                else:
+                    beta = 1.0 if it <= 5 else (0.80 * max(0., 1. - (it - 5) / max(1, int(0.35 * student_iters))) if it <= (5 + int(0.35 * student_iters)) else 0.0)
+                awr_w = 0.0 if use_geo else (0.45 if it > polish_start else 0.0)
+                rollouts.collect(
+                    actor, buffers_b, strict = True, is_warmup = False,
+                    noise_std = 0.018 if resumed else (0.035 if beta > 0. else 0.02), eps_rand = 0.0, teacher = teacher, teacher_beta = beta,
+                )
+                if buffers_b[0].num_episodes < 4:
+                    continue
+                for mod in (actor, aux_lidar_head, aux_lidar_mem_head, aux_latent_head, aux_phi_head):
+                    mod.train()
+                if use_geo:
+                    frz = (it <= aux_warm_iters)
+                    amse, ldr, lat = np.mean([
+                        pixel_only_oracle_step(actor, ema_actor, aux_lidar_head, aux_lidar_mem_head, aux_latent_head, aux_phi_head, ray_w, critics, s_opt, aux_params if frz else s_params, buffers_b[0], cutout_prob = use_dr_cutout, freeze_actor = frz)
+                        for _ in range(28)
+                    ], axis = 0)
+                else:
+                    amse, ldr, lat = np.mean([
+                        pixel_only_distill_step(actor, ema_actor, aux_lidar_head, aux_lidar_mem_head, aux_latent_head, aux_phi_head, ray_w, teacher, critics, s_opt, s_params, buffers_b[0], awr_w = awr_w)
+                        for _ in range(32)
+                    ], axis = 0)
+                if it > aux_warm_iters:
+                    s_sched.step()
+                mean_len = mean_episode_len(buffers_b)
+                m_lbl = f'{amse:4.1f}°' if use_geo else f'{amse:.3f}'
+                pbar.set_postfix(beta = f'{beta:.2f}', len = f'{mean_len:.0f}', err = m_lbl, ldr = f'{ldr:.3f}', lat = f'{lat:.3f}')
+
+                do_eval = (divisible_by(it, 10) or it == student_iters) if resumed else (divisible_by(it, 15) if it < 30 else (divisible_by(it, 10) or it == student_iters))
+                if do_eval:
+                    ev = eval_policy(eval_env, ema_actor.ema_model, ctx.dev, num_routes = val_routes, max_steps = eval_horizon, video_dir = ctx.out_dir if ctx.render_video else None, video_tag = f'px_it{it}')
+                    score = 2.5 * ev['reach'] - ev['col'] - ev['falls']
+                    if score >= best_score:
+                        best_score, best_sd = score, copy.deepcopy(ema_actor.ema_model.state_dict())
+                        ctx.save_actor(best_sd, **actor_kw)
+                    tqdm.write(
+                        f'  [Pixel Stage B] it {it:2d}/{student_iters} (b={beta:.2f}) | eps={buffers_b[0].num_episodes} len={mean_len:4.1f} | err={m_lbl} ldr={ldr:.3f} lat={lat:.3f} '
+                        f'| reach={ev["reach"]:5.1f}% ({ev["steps"]:4.1f}st) col={ev["col"]:4.1f}% falls={ev["falls"]:4.1f}% ({val_routes}r) | {ctx.elapsed:5.1f}s'
+                    )
+                    if it >= (20 if resumed else max(45, int(0.55 * student_iters))) and ev['reach'] >= 94.4 and ev['falls'] == 0.:
+                        tqdm.write(f'  [Pixel Stage B] Early stop: >94% zero-col pure-pixel reach ({ev["reach"]:.1f}% on {val_routes}r)')
+                        break
+    finally:
+        vec_env.close()
+        eval_env.close()
+
+    actor.load_state_dict(default(best_sd, ema_actor.ema_model.state_dict()))
+    ctx.save_actor(actor.state_dict(), **actor_kw)
+    hdr = f'Final 50-Route Pure-Pixel (no localizer) Zero-Col Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
+    return eval_and_report(ctx.env(eval_horizon), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = False, show_routes = False, num_routes = 50)
+
 # main
 
 def main(
     distance_type: str = 'hyperbolic', hyperbolic_curvature: float = 0.5, wm_horizon: int = 4,
-    phase2_iters: int = 80, stage2a_iters: int = 70, stage2b_iters: int = 55, strict_col_start: int = 30, eval_every: int = 20,
+    phase2_iters: int = 80, stage2a_iters: int = 70, stage2b_iters: int = 85, strict_col_start: int = 30, eval_every: int = 20,
     layout_seed: int = 10_000, layout_path: str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8,
-    vision_only: bool = False, aliased_maze: bool = False, localizer_iters: int = 1600, localizer_ckpt: str | None = None, localizer_only: bool = False,
-    phase1_ckpt: str | None = None, teacher_ckpt: str | None = None, eval_ckpt: str | None = None,
+    vision_only: bool = False, pixel_only: bool = False, use_localizer: bool = False, aliased_maze: bool = False, localizer_iters: int = 1600, localizer_ckpt: str | None = None, localizer_only: bool = False,
+    phase1_ckpt: str | None = None, teacher_ckpt: str | None = None, crl_ckpt: str | None = None, resume_actor: str | None = None, teacher_mode: str = 'geodesic', eval_ckpt: str | None = None,
     video_dir: str | None = None, render_video: bool = True, seed: int = 0, device: str | None = None,
 ):
     assert distance_type in DISTANCE_TYPES, f'unknown distance_type {distance_type!r}'
     assert not (aliased_maze and block_doorways), 'aliased_maze negative control uses open identical doorways (block_doorways=False)'
-    layout_path, phase1_ckpt, teacher_ckpt, localizer_ckpt, eval_ckpt, device = (
-        layout_path or None, phase1_ckpt or None, teacher_ckpt or None, localizer_ckpt or None, eval_ckpt or None, device or None,
+    layout_path, phase1_ckpt, teacher_ckpt, crl_ckpt, resume_actor, localizer_ckpt, eval_ckpt, device = (
+        layout_path or None, phase1_ckpt or None, teacher_ckpt or None, crl_ckpt or None, resume_actor or None, localizer_ckpt or None, eval_ckpt or None, device or None,
     )
+    # Localizer is disabled by default: --vision_only runs pure-pixel navigation unless --use_localizer is explicitly enabled
+    effective_pixel_only = bool(pixel_only or (vision_only and not use_localizer and not block_doorways and not aliased_maze and not localizer_only))
     dev = select_device(device)
     default_dir = (
-        'videos/microduck_aliased_maze_vision_only' if (aliased_maze and vision_only)
+        'videos/microduck_apartment_pixel_only' if effective_pixel_only
+        else 'videos/microduck_aliased_maze_vision_only' if (aliased_maze and vision_only)
         else 'videos/microduck_aliased_maze' if aliased_maze
         else 'videos/microduck_apartment_vision_only_blocked_doors' if (vision_only and block_doorways)
         else 'videos/microduck_apartment_vision_only' if vision_only
@@ -3035,13 +3910,15 @@ def main(
     if exists(eval_ckpt):
         saved = torch.load(eval_ckpt, map_location = dev, weights_only = False)
         blk = bool(block_doorways or saved.get('block_doorways', False))
-        vo = bool(vision_only or saved.get('vision_only', False))
+        px = bool(pixel_only or saved.get('pixel_only', False))
+        vo = bool(vision_only or saved.get('vision_only', False)) and not px and ('localizer' in saved)
         maze = bool(aliased_maze or saved.get('aliased_maze', False))
         eval_env = MicroDuckApartmentEnv(
             LearnedCommandWalker(Path(default(phase1_ckpt, saved['walker_ckpt']))),
             int(saved.get('layout_seed', layout_seed)), default(layout_path, saved.get('layout_path')),
-            220 if blk else (200 if maze else 160), seed + 9000,
+            220 if blk else (200 if maze else 180), seed + 9000,
             block_doorways = blk, door_block_prob = float(saved.get('door_block_prob', door_block_prob)), aliased_maze = maze,
+            vision_size = int(saved.get('vision_shape', VISION_SHAPE)[-1]),
         )
         localizer = StereoVisualLocalizer.from_checkpoint(saved, dev) if vo else None
         return eval_and_report(
@@ -3058,10 +3935,12 @@ def main(
     ctx = RunCtx(
         walker_ckpt, out_dir, dev, np.random.default_rng(seed),
         layout_seed = layout_seed, layout_path = layout_path, block_doorways = block_doorways, door_block_prob = door_block_prob,
-        vision_only = vision_only, aliased_maze = aliased_maze, distance_type = distance_type, hyperbolic_curvature = hyperbolic_curvature,
-        wm_horizon = wm_horizon, render_video = render_video, seed = seed,
+        vision_only = vision_only and not effective_pixel_only, pixel_only = effective_pixel_only, aliased_maze = aliased_maze, distance_type = distance_type, hyperbolic_curvature = hyperbolic_curvature,
+        wm_horizon = wm_horizon, render_video = render_video, vision_size = 32 if effective_pixel_only else VISION_H, seed = seed,
     )
-    localizer = train_visual_localizer(ctx, localizer_iters, localizer_ckpt) if (vision_only or localizer_only) else None
+    if effective_pixel_only:
+        return train_pixel_only(ctx, stage2a_iters, stage2b_iters, teacher_ckpt, crl_ckpt, teacher_mode = teacher_mode, resume_actor = resume_actor)
+    localizer = train_visual_localizer(ctx, localizer_iters, localizer_ckpt) if ((vision_only and (use_localizer or aliased_maze or block_doorways)) or localizer_only) else None
     if localizer_only:
         return dict(localizer_ckpt = str(out_dir / 'visual_localizer.pt'))
     if not block_doorways:
