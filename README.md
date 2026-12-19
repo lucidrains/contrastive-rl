@@ -110,6 +110,35 @@ trainer = ContrastiveRLTrainer(
 )
 ```
 
+## hyperbolic waypoint planning (H-Bisect)
+
+`h_bisect_plan` extends C-Slerp to hyperbolic space via **Recursive Hyperbolic Bisection** (Gemini Neon et al.), sharing the same interface as `c_slerp_plan`. Direct hyperbolic geodesics curve into the empty interior of the learned representation and can only turn once; pairing `h_bisect_plan` with a `HyperbolicMidpointNet` (trained on `(start, midpoint, end)` triplets from trajectories) recursively bisects toward the goal ($w_k = M_\theta(z_0, w_{k-1})$), producing multi-turn waypoints on the data manifold with no replay bank. Pass `cond` (e.g. a recurrent belief state) for dynamic rerouting in POMDPs, and `lorentz_dim = d` on `ContrastiveLearning(use_hyperbolic = True)` for asymmetric Lorentz transitions.
+
+```python
+from contrastive_rl_pytorch import HyperbolicMidpointNet, h_bisect_plan
+
+# train on (start, midpoint, end) triplets from short walks
+midpoint_net = HyperbolicMidpointNet(dim = 16, curvature = 0.5)
+loss = midpoint_net.loss(z_a, z_b, z_mid)
+
+# zero-shot planning (same interface as c_slerp_plan; pass cond = belief when paths can change)
+plan = h_bisect_plan(
+    state_embed,
+    goal_embed,
+    midpoint_net,
+    curvature = 0.5,
+    num_waypoints = 5,
+    threshold = -2.,
+    score_fn = score_fn
+)
+```
+
+Benchmark against Spherical + C-Slerp:
+
+```shell
+$ uv run train_maze_h_bisect.py --layout medium --compare
+```
+
 ## temporal distance regularization
 
 `SigmoidContrastiveLearning(time_weight = ..., sep_weight = ...)` adds ChronoSRL's `L_time` and `L_sep` to the sigmoid critic. Set `goal_discount` separately from `discount` to use a different horizon for goal sampling.

@@ -89,6 +89,7 @@ from contrastive_rl_pytorch import (
 )
 from contrastive_rl_pytorch.contrastive_rl import sample_action_candidates
 from contrastive_rl_pytorch.latent_world_model import NormedResidualMLP, calc_step_weights, decay_grad
+from gaussian_splat import GaussianSplat, composite_dynamic_zbuf
 
 # constants
 
@@ -104,7 +105,7 @@ WALL_THICK, WALL_HEIGHT = 0.06, 0.28
 ROBOT_RADIUS, GOAL_RADIUS, GOAL_SCALE = 0.088, 0.20, 1.60
 CLUTTER_RANGE = (10, 16)
 DOOR_VIS_RANGE, DOOR_VIS_FOV_TAN = 1.15, math.tan(math.radians(44.))
-VIS_RAY_GROUPS = np.array([1, 0, 0, 0, 0, 0], np.uint8)
+VIS_RAY_GROUPS = np.array([1, 0, 0, 0, 0, 1], np.uint8)
 
 N_RAYS, LIDAR_MAX_RANGE = 36, 2.00
 DIM_POSE, DIM_ONBOARD, DIM_EVENT = 4, 9, 7
@@ -125,7 +126,7 @@ WALKER_VX_RATIO, WALKER_W_RATIO = 0.423, 0.592
 GRID_RES, GRID_NX, GRID_NY = 0.04, 105, 65
 RAY_ANGLES = np.linspace(0., 2. * math.pi, N_RAYS, endpoint = False, dtype = np.float64)
 RAY_COS, RAY_SIN = np.cos(RAY_ANGLES), np.sin(RAY_ANGLES)
-RAY_GROUPS = np.array([1, 0, 0, 0, 1, 0], np.uint8)
+RAY_GROUPS = np.array([1, 0, 0, 0, 1, 1], np.uint8)
 
 POOL_SPECS = (
     ('walls',           64,  'wall', 'box',      '0.05 0.05 0.05',  'mocap',  {}),
@@ -1075,10 +1076,11 @@ def build_apartment_model() -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarra
 class MicroDuckApartmentEnv:
     def __init__(
         self, walker: LearnedCommandWalker, layout_seed: int = 10_000, layout_path: str | None = None, horizon: int = 110, seed: int = 0,
-        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False, vision_size: int = VISION_H,
+        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False, vision_size: int = VISION_H, splat_path: str | None = None,
     ):
         self.walker, self.layout_seed, self.layout_path, self.horizon = walker, layout_seed, layout_path, horizon
         self.block_doorways, self.door_block_prob, self.render_stereo, self.aliased_maze, self.vision_size = block_doorways, door_block_prob, render_stereo, aliased_maze, int(vision_size)
+        self.splat_path = splat_path
         self.rng = np.random.default_rng(seed)
 
         self.model, self.pool_ids, self.home_qpos, self.home_ctrl = build_apartment_model()
@@ -1086,8 +1088,10 @@ class MicroDuckApartmentEnv:
         self._ray_gid, self._ray_dist, self._multiray_has_normal = np.full(N_RAYS, -1, np.int32), np.full(N_RAYS, -1., np.float64), True
         self._clutter_qpos = self.data.qpos[len(self.home_qpos):].copy()
 
-        self._stereo_opt, self._view_opt = mujoco.MjvOption(), mujoco.MjvOption()
+        self._stereo_opt, self._view_opt, self._dyn_opt = mujoco.MjvOption(), mujoco.MjvOption(), mujoco.MjvOption()
         self._stereo_opt.geomgroup[1:5], self._view_opt.geomgroup[3:5] = 0, 0
+        self._dyn_opt.geomgroup[:], self._dyn_opt.geomgroup[5] = 0, 1
+        self._splat = GaussianSplat.load(splat_path, device = 'cpu') if (render_stereo and exists(splat_path)) else None
         self._stereo_renderer = mujoco.Renderer(self.model, height = self.vision_size, width = self.vision_size) if render_stereo else None
         if exists(self._stereo_renderer):
             self._stereo_renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
@@ -1114,6 +1118,10 @@ class MicroDuckApartmentEnv:
                     self.model.geom_rgba[gid] = (*item.rgba[:3], 1.) if int(self.model.geom_group[gid]) == 4 else item.rgba
                     if item.kind.startswith('door_blocker_'):
                         self._blocker_gids.setdefault(int(item.kind.rsplit('_', 1)[-1]), set()).add(gid)
+                        if int(self.model.geom_group[gid]) != 4:
+                            self.model.geom_group[gid] = 5
+                    elif int(self.model.geom_group[gid]) == 5:
+                        self.model.geom_group[gid] = 0
                 else:
                     pos, quat, sz, rb, bb = [0., 0., -5.], [1., 0., 0., 0.], (0.005,) * 3, 0.01, (0.005,) * 3
                 if mid >= 0:
@@ -1128,6 +1136,7 @@ class MicroDuckApartmentEnv:
         for key in CLUTTER_KEYS:
             items = lay.pools[key]
             for i, gid in enumerate(self.pool_ids[key]):
+                self.model.geom_group[gid] = 5
                 qadr = int(self.model.jnt_qposadr[int(self.model.body_jntadr[int(self.model.geom_bodyid[gid])])])
                 if i < len(items):
                     it = items[i]
@@ -1188,6 +1197,23 @@ class MicroDuckApartmentEnv:
     def _render_stereo(self) -> np.ndarray:
         mujoco.mj_camlight(self.model, self.data)
         bind_gl_ctx(self._stereo_renderer)
+        if exists(self._splat):
+            cids = self.pool_ids['stereo_cams']
+            cpos = torch.from_numpy(np.stack([self.data.cam_xpos[c] for c in cids]).astype(np.float32))
+            crot = torch.from_numpy(np.stack([self.data.cam_xmat[c].reshape(3, 3) for c in cids]).astype(np.float32))
+            with torch.no_grad():
+                rgb_gs, dep_gs = self._splat.render(cpos, crot, CAM_FOVY, self.vision_size, self.vision_size, max_k = 768, chunk_k = 96)
+            rgb_gs_u8, dep_gs_np = (rgb_gs.numpy() * 255.0).clip(0, 255).astype(np.uint8), dep_gs.numpy()
+            views = []
+            for i, cam in enumerate(('stereo_left', 'stereo_right')):
+                self._stereo_renderer.update_scene(self.data, camera = cam, scene_option = self._dyn_opt)
+                rgb_dyn = self._stereo_renderer.render()
+                self._stereo_renderer.enable_depth_rendering()
+                self._stereo_renderer.update_scene(self.data, camera = cam, scene_option = self._dyn_opt)
+                dep_dyn = self._stereo_renderer.render()
+                self._stereo_renderer.disable_depth_rendering()
+                views.append(composite_dynamic_zbuf(rgb_gs_u8[i], dep_gs_np[i], rgb_dyn, dep_dyn).transpose(2, 0, 1))
+            return np.stack(views).astype(np.uint8, copy = True)
         views = []
         for cam in ('stereo_left', 'stereo_right'):
             self._stereo_renderer.update_scene(self.data, camera = cam, scene_option = self._stereo_opt)
@@ -1538,11 +1564,11 @@ def _sample_extra_goals(env: MicroDuckApartmentEnv, main_goal: np.ndarray, n_tot
     extras = [env.sample_point_in_room(rnames[int(ri)]) for ri in picks]
     return np.stack([np.asarray(main_goal, np.float32), *extras], axis = 0).astype(np.float32)
 
-def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, horizon: int, seed: int, block_doorways: bool, door_block_prob: float, render_stereo: bool, aliased_maze: bool, vision_size: int = VISION_H, use_oracle: bool = False):
+def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, horizon: int, seed: int, block_doorways: bool, door_block_prob: float, render_stereo: bool, aliased_maze: bool, vision_size: int = VISION_H, use_oracle: bool = False, splat_path: str | None = None):
     torch.set_num_threads(1)
     env = MicroDuckApartmentEnv(
         LearnedCommandWalker(Path(ckpt_str)), layout_seed, layout_path, horizon, seed,
-        block_doorways = block_doorways, door_block_prob = door_block_prob, render_stereo = render_stereo, aliased_maze = aliased_maze, vision_size = vision_size,
+        block_doorways = block_doorways, door_block_prob = door_block_prob, render_stereo = render_stereo, aliased_maze = aliased_maze, vision_size = vision_size, splat_path = splat_path,
     )
     oracle, cur_goals, last_pose = (GeodesicSimOracle(epistemic = True) if use_oracle else None), None, None
     conn.send('ready')
@@ -1577,12 +1603,12 @@ def _apt_worker(conn, ckpt_str: str, layout_seed: int, layout_path: str | None, 
 class SubprocVecEnv:
     def __init__(
         self, ckpt: Path, layout_seed: int, layout_path: str | None, num_envs: int, horizon: int, seed: int,
-        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False, vision_size: int = VISION_H, use_oracle: bool = False,
+        *, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False, vision_size: int = VISION_H, use_oracle: bool = False, splat_path: str | None = None,
     ):
         ctx, self.conns, self.procs = mp.get_context('spawn'), [], []
         for i in range(num_envs):
             parent, child = ctx.Pipe()
-            args = (child, str(ckpt), layout_seed, layout_path, horizon, seed + 100 * i, block_doorways, door_block_prob, render_stereo, aliased_maze, vision_size, use_oracle)
+            args = (child, str(ckpt), layout_seed, layout_path, horizon, seed + 100 * i, block_doorways, door_block_prob, render_stereo, aliased_maze, vision_size, use_oracle, splat_path)
             proc = ctx.Process(target = _apt_worker, args = args, daemon = True)
             proc.start()
             child.close()
@@ -3358,6 +3384,7 @@ class RunCtx:
     rng: np.random.Generator
     layout_seed: int = 10_000
     layout_path: str | None = None
+    splat_path: str | None = None
     block_doorways: bool = False
     door_block_prob: float = 0.8
     vision_only: bool = False
@@ -3381,11 +3408,11 @@ class RunCtx:
         return time.perf_counter() - self.t_start
 
     def env(self, horizon: int, seed_off: int = 9000, **kw) -> MicroDuckApartmentEnv:
-        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, vision_size = self.vision_size), **kw}
+        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, vision_size = self.vision_size, splat_path = self.splat_path), **kw}
         return MicroDuckApartmentEnv(LearnedCommandWalker(self.walker_ckpt), self.layout_seed, self.layout_path, horizon, self.seed + seed_off, **kw)
 
     def vec_env(self, num_envs: int, horizon: int, seed_off: int = 1000, **kw) -> SubprocVecEnv:
-        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, vision_size = self.vision_size), **kw}
+        kw = {**dict(block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, vision_size = self.vision_size, splat_path = self.splat_path), **kw}
         return SubprocVecEnv(self.walker_ckpt, self.layout_seed, self.layout_path, num_envs, horizon, self.seed + seed_off, **kw)
 
     def critics(self, num_topos: int, dim_state: int, dim_goal: int, gamma: float, t_max: int, *, egocentric_surv: bool = False) -> SafeCRLCritics:
@@ -3882,15 +3909,15 @@ def train_pixel_only(ctx: RunCtx, teacher_iters: int, student_iters: int, teache
 def main(
     distance_type: str = 'hyperbolic', hyperbolic_curvature: float = 0.5, wm_horizon: int = 4,
     phase2_iters: int = 80, stage2a_iters: int = 70, stage2b_iters: int = 85, strict_col_start: int = 30, eval_every: int = 20,
-    layout_seed: int = 10_000, layout_path: str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8,
+    layout_seed: int = 10_000, layout_path: str | None = None, splat_path: str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8,
     vision_only: bool = False, pixel_only: bool = False, use_localizer: bool = False, aliased_maze: bool = False, localizer_iters: int = 1600, localizer_ckpt: str | None = None, localizer_only: bool = False,
     phase1_ckpt: str | None = None, teacher_ckpt: str | None = None, crl_ckpt: str | None = None, resume_actor: str | None = None, teacher_mode: str = 'geodesic', eval_ckpt: str | None = None,
     video_dir: str | None = None, render_video: bool = True, seed: int = 0, device: str | None = None,
 ):
     assert distance_type in DISTANCE_TYPES, f'unknown distance_type {distance_type!r}'
     assert not (aliased_maze and block_doorways), 'aliased_maze negative control uses open identical doorways (block_doorways=False)'
-    layout_path, phase1_ckpt, teacher_ckpt, crl_ckpt, resume_actor, localizer_ckpt, eval_ckpt, device = (
-        layout_path or None, phase1_ckpt or None, teacher_ckpt or None, crl_ckpt or None, resume_actor or None, localizer_ckpt or None, eval_ckpt or None, device or None,
+    layout_path, splat_path, phase1_ckpt, teacher_ckpt, crl_ckpt, resume_actor, localizer_ckpt, eval_ckpt, device = (
+        layout_path or None, splat_path or None, phase1_ckpt or None, teacher_ckpt or None, crl_ckpt or None, resume_actor or None, localizer_ckpt or None, eval_ckpt or None, device or None,
     )
     # Localizer is disabled by default: --vision_only runs pure-pixel navigation unless --use_localizer is explicitly enabled
     effective_pixel_only = bool(pixel_only or (vision_only and not use_localizer and not block_doorways and not aliased_maze and not localizer_only))
@@ -3934,7 +3961,7 @@ def main(
     np.random.seed(seed)
     ctx = RunCtx(
         walker_ckpt, out_dir, dev, np.random.default_rng(seed),
-        layout_seed = layout_seed, layout_path = layout_path, block_doorways = block_doorways, door_block_prob = door_block_prob,
+        layout_seed = layout_seed, layout_path = layout_path, splat_path = splat_path, block_doorways = block_doorways, door_block_prob = door_block_prob,
         vision_only = vision_only and not effective_pixel_only, pixel_only = effective_pixel_only, aliased_maze = aliased_maze, distance_type = distance_type, hyperbolic_curvature = hyperbolic_curvature,
         wm_horizon = wm_horizon, render_video = render_video, vision_size = 32 if effective_pixel_only else VISION_H, seed = seed,
     )

@@ -21,9 +21,6 @@ from contrastive_rl_pytorch.contrastive_rl import (
     calc_distance,
     HTCLinear,
     HyperboloidHead,
-    hyperboloid_expmap_0,
-    hyperboloid_geodesic_dist,
-    hyperboloid_minkowski_inner,
     sample_random_state,
     sample_truncated_geometric,
     sample_truncated_geometric_time,
@@ -40,6 +37,20 @@ from contrastive_rl_pytorch.action_distr import (
 from contrastive_rl_pytorch.c_slerp import (
     CSlerpPlan,
     c_slerp_plan
+)
+
+from contrastive_rl_pytorch.h_bisect import (
+    HBisectPlan,
+    HyperbolicMidpointNet,
+    LorentzIsometry,
+    h_bisect_plan,
+    hslerp,
+    hyperboloid_expmap_0,
+    hyperboloid_geodesic_dist,
+    hyperboloid_logmap_0,
+    hyperboloid_midpoint,
+    hyperboloid_minkowski_inner,
+    hyperboloid_to_poincare
 )
 
 from contrastive_rl_pytorch.latent_world_model import (
@@ -95,6 +106,14 @@ __all__ = [
     'MeanConcBetaActionAdapter',
     'CSlerpPlan',
     'c_slerp_plan',
+    'HBisectPlan',
+    'HyperbolicMidpointNet',
+    'h_bisect_plan',
+    'hslerp',
+    'hyperboloid_midpoint',
+    'hyperboloid_logmap_0',
+    'hyperboloid_to_poincare',
+    'LorentzIsometry',
     'HTCLinear',
     'HyperboloidHead',
     'hyperboloid_expmap_0',

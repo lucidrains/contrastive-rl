@@ -114,3 +114,37 @@ def test_neural_slam_module_shapes_and_ttt_grads():
     bo = bn(bev)
     assert bo['wall_logit'].shape == (2, tma.GRID_NX, tma.GRID_NY)
     assert bo['furn_h'].shape == (2, tma.GRID_NX, tma.GRID_NY)
+
+
+def test_gaussian_splat_render_grad_and_zbuf(tmp_path: Path):
+    from gaussian_splat import GaussianSplat, composite_dynamic_zbuf
+
+    n = 64
+    means = torch.randn(n, 3) * 0.4 + torch.tensor([1.0, 0.0, 0.15])
+    splat = GaussianSplat(
+        means = means,
+        log_scales = torch.full((n, 3), math.log(0.04)),
+        quats = torch.tensor([[1., 0., 0., 0.]]).repeat(n, 1),
+        raw_opacity = torch.full((n,), 1.5),
+        raw_rgb = torch.zeros(n, 3),
+    )
+    cam_pos = torch.tensor([[0.0, 0.0, 0.21], [0.0, -0.07, 0.21]])
+    cam_rot = torch.from_numpy(sma.phone_cam_rot(0.0, -0.2, 0.0).astype(np.float32))[None].repeat(2, 1, 1)
+
+    rgb, dep = splat.render(cam_pos, cam_rot, fovy = 100.0, height = 16, width = 16)
+    assert rgb.shape == (2, 16, 16, 3) and dep.shape == (2, 16, 16)
+    (rgb.mean() + dep.mean()).backward()
+    assert exists(splat.means.grad) and torch.isfinite(splat.means.grad).all()
+    assert exists(splat.raw_rgb.grad) and torch.isfinite(splat.raw_rgb.grad).all()
+
+    p = splat.save(tmp_path / 'test_splat.pt')
+    reloaded = GaussianSplat.load(p)
+    assert reloaded.num_gaussians == n
+
+    rgb_gs = np.full((8, 8, 3), 100, np.uint8)
+    rgb_dyn = np.full((8, 8, 3), 220, np.uint8)
+    dep_gs = np.full((8, 8), 1.5, np.float32)
+    dep_dyn = np.full((8, 8), 5.0, np.float32)
+    dep_dyn[2:4, 2:4] = 0.6
+    comp = composite_dynamic_zbuf(rgb_gs, dep_gs, rgb_dyn, dep_dyn)
+    assert (comp[2:4, 2:4] == 220).all() and (comp[0, 0] == 100).all()

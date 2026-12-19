@@ -1575,3 +1575,231 @@ def test_latent_rollout_distance_types(model_based, distance_type):
         assert not has_grad(crl.phi_hyp)
 
 
+@param('curvature', (0.25, 0.5, 1.0))
+def test_h_bisect_primitives_and_lorentz(curvature):
+    from contrastive_rl_pytorch import (
+        LorentzIsometry,
+        hslerp,
+        hyperboloid_expmap_0,
+        hyperboloid_geodesic_dist,
+        hyperboloid_logmap_0,
+        hyperboloid_midpoint,
+        hyperboloid_to_poincare
+    )
+
+    torch.manual_seed(0)
+    dim = 8
+
+    u = torch.randn(6, dim, dtype = torch.float64) * 1.5
+    v = torch.randn(6, dim, dtype = torch.float64) * 1.5
+
+    x = hyperboloid_expmap_0(u, curvature = curvature)
+    y = hyperboloid_expmap_0(v, curvature = curvature)
+
+    # logmap_0 is the exact inverse of expmap_0
+
+    assert torch.allclose(hyperboloid_logmap_0(x, curvature = curvature), u, atol = 1e-9)
+
+    # Poincare projection stays strictly inside the unit ball
+
+    poinc = hyperboloid_to_poincare(x, curvature = curvature, unit_ball = True)
+    assert poinc.shape == (6, dim)
+    assert (poinc.norm(dim = -1) < 1.).all()
+
+    # hslerp has constant geodesic speed and matches hyperboloid_midpoint at t = 0.5
+
+    ts = torch.linspace(0., 1., 5, dtype = torch.float64)
+    pts = hslerp(x[0], y[0], ts, curvature = curvature)
+    assert pts.shape == (5, dim + 1)
+
+    d_xy = hyperboloid_geodesic_dist(x[0], y[0], curvature = curvature, smoothened = False)
+    d_xt = hyperboloid_geodesic_dist(x[0].unsqueeze(0).expand_as(pts), pts, curvature = curvature, smoothened = False)
+    assert torch.allclose(d_xt, ts * d_xy, atol = 1e-8)
+
+    mid = hyperboloid_midpoint(x[0], y[0], curvature = curvature)
+    assert torch.allclose(mid, pts[2], atol = 1e-8)
+
+    # large-radius float32 stability (no cancellation when x == y at r ~ 1e4)
+
+    far_u = torch.randn(4, dim) * 14.
+    far_x = hyperboloid_expmap_0(far_u, curvature = curvature)
+    far_mid = hyperboloid_midpoint(far_x, far_x, curvature = curvature)
+    assert torch.isfinite(far_mid).all()
+    assert torch.allclose(far_mid, far_x, rtol = 1e-5, atol = 1e-5)
+
+    # LorentzIsometry stays in SO^+(1, d) and preserves hyperbolic geodesic distances
+
+    for mode in ('full', 'rotation', 'boost'):
+        lorentz = LorentzIsometry(dim, mode = mode).double()
+        with torch.no_grad():
+            if lorentz.rot_param is not None:
+                lorentz.rot_param.normal_(std = 0.3)
+            if lorentz.boost_param is not None:
+                lorentz.boost_param.normal_(std = 0.4)
+
+        L = lorentz.matrix()
+        J = torch.diag(torch.tensor([-1.] + [1.] * dim, dtype = torch.float64))
+        assert torch.allclose(L.T @ J @ L, J, atol = 1e-10)
+        assert L[0, 0] >= 1. - 1e-10
+
+        d_orig = hyperboloid_geodesic_dist(x, y, curvature = curvature, smoothened = False)
+        d_iso = hyperboloid_geodesic_dist(lorentz(x), lorentz(y), curvature = curvature, smoothened = False)
+        assert torch.allclose(d_orig, d_iso, atol = 1e-9)
+
+
+def test_h_bisect_plan_e2e():
+    from contrastive_rl_pytorch import (
+        HBisectPlan,
+        HyperbolicMidpointNet,
+        LorentzIsometry,
+        h_bisect_plan,
+        hyperboloid_expmap_0,
+        hyperboloid_geodesic_dist
+    )
+
+    torch.manual_seed(0)
+    dim, curvature = 8, 0.5
+
+    pts = hyperboloid_expmap_0(torch.randn(16, dim) * 1.5, curvature = curvature)
+    state_embed, goal_embed = pts[0], pts[1]
+
+    # 1. closed-form H-Slerp (midpoint_fn = None), identical unpack interface to c_slerp_plan
+
+    plan = h_bisect_plan(state_embed, goal_embed, curvature = curvature, num_waypoints = 3, alpha = 0.)
+    assert isinstance(plan, HBisectPlan)
+    waypoints, num_waypoints, selected_index, subgoal = plan
+    assert num_waypoints == 3
+    assert waypoints.shape == (4, dim + 1)
+    assert selected_index is None and subgoal is None
+    assert torch.allclose(waypoints[-1], goal_embed, atol = 1e-5)
+
+    d_to_goal = hyperboloid_geodesic_dist(waypoints, goal_embed.unsqueeze(0).expand_as(waypoints), curvature = curvature, smoothened = False)
+    assert torch.all(d_to_goal[1:] < d_to_goal[:-1])
+
+    # 2. bank-free HyperbolicMidpointNet (1D & batched 2D, with belief cond)
+
+    score_fn = lambda st, wps: -hyperboloid_geodesic_dist(st.unsqueeze(0).expand_as(wps), wps, curvature = curvature, smoothened = False)
+    batched_score = lambda st, wps: -hyperboloid_geodesic_dist(st.unsqueeze(1).expand_as(wps), wps, curvature = curvature, smoothened = False)
+
+    mid_net = HyperbolicMidpointNet(dim, dim_cond = 3, dim_hidden = 32, curvature = curvature)
+    cond = torch.randn(5, 3)
+    loss = mid_net.loss(pts[:5], pts[5:10], pts[10:15], cond = cond)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert all(p.grad is not None for p in mid_net.parameters())
+
+    with torch.no_grad():
+        mplan_1d = h_bisect_plan(
+            state_embed,
+            goal_embed,
+            mid_net,
+            cond = cond[0],
+            curvature = curvature,
+            num_waypoints = 3,
+            threshold = -100.,
+            score_fn = score_fn
+        )
+        assert mplan_1d.waypoints.shape == (4, dim + 1)
+        assert mplan_1d.selected_index == 3
+        assert torch.allclose(mplan_1d.subgoal, goal_embed, atol = 1e-5)
+
+        mplan_2d = h_bisect_plan(
+            pts[:5],
+            pts[5:10],
+            mid_net,
+            cond = cond,
+            curvature = curvature,
+            num_waypoints = 3,
+            alpha = 0.2,
+            threshold = -2.,
+            score_fn = batched_score
+        )
+        assert mplan_2d.waypoints.shape == (5, 4, dim + 1)
+        assert mplan_2d.selected_index.shape == (5,)
+        assert mplan_2d.subgoal.shape == (5, dim + 1)
+        assert torch.isfinite(mplan_2d.subgoal).all()
+
+    # 3. Lorentz isometry SO^+(1, d) with closed-form HC-Slerp
+
+    lorentz = LorentzIsometry(dim, mode = 'full')
+    with torch.no_grad():
+        lorentz.rot_param.normal_(std = 0.2)
+        lorentz.boost_param.normal_(std = 0.2)
+
+    bplan = h_bisect_plan(
+        pts[:5],
+        pts[5:10],
+        lorentz = lorentz,
+        curvature = curvature,
+        num_waypoints = None,
+        max_num_waypoints = 3,
+        alpha = 0.2,
+        threshold = -2.,
+        score_fn = batched_score
+    )
+    assert bplan.waypoints.shape == (5, 4, dim + 1)
+    assert bplan.selected_index.shape == (5,)
+    assert bplan.subgoal.shape == (5, dim + 1)
+    assert torch.isfinite(bplan.subgoal).all()
+
+    zplan = h_bisect_plan(state_embed, goal_embed, mid_net, cond = cond[0], curvature = curvature, num_waypoints = 0, score_fn = score_fn)
+    assert zplan.waypoints.shape == (1, dim + 1) and zplan.selected_index == 0
+
+
+def test_lorentz_critic_and_world_model_planner_h_bisect():
+    from contrastive_rl_pytorch import (
+        ContrastiveLearning,
+        ContrastiveWorldModel,
+        HyperbolicMidpointNet,
+        WorldModelPlanner
+    )
+
+    torch.manual_seed(0)
+    dim_state, action_dim, dim_embed = 12, 4, 8
+
+    state_encoder = nn.Sequential(nn.Linear(dim_state, 32), nn.SiLU(), nn.Linear(32, dim_embed))
+
+    cl = ContrastiveLearning(
+        use_hyperbolic = True,
+        hyperbolic_curvature = 0.5,
+        lorentz_dim = dim_embed
+    )
+
+    model = ContrastiveWorldModel(
+        state_encoder,
+        action_dim = action_dim,
+        dim_embed = dim_embed,
+        contrastive_learn = cl,
+        discrete_action = True,
+        dim_hidden = 32
+    )
+
+    state = torch.randn(8, dim_state)
+    next_state = torch.randn(8, dim_state)
+    goal = torch.randn(8, dim_state)
+    action = torch.randint(0, action_dim, (8,))
+
+    losses = model.losses(state, action, next_state, goal)
+    losses['loss'].backward()
+    assert cl.lorentz.rot_param.grad is not None
+    assert cl.lorentz.boost_param.grad is not None
+
+    mid_net = HyperbolicMidpointNet(dim_embed, dim_hidden = 32, curvature = 0.5).eval()
+
+    planner = WorldModelPlanner(
+        model,
+        horizon = 2,
+        num_samples = 16,
+        num_elites = 4,
+        num_iters = 2,
+        discrete_action = True,
+        num_actions = action_dim,
+        use_h_bisect = True,
+        h_bisect_kwargs = dict(num_waypoints = 3, threshold = -5.)
+    )
+
+    hb_plan = planner.plan(state[0], goal[0], midpoint_fn = mid_net)
+    assert hb_plan.actions.shape == (2,)
+    assert hb_plan.waypoints.shape == (4, dim_embed + 1)
+    assert hb_plan.subgoal.shape == (dim_embed + 1,)
+    assert torch.isfinite(hb_plan.score)

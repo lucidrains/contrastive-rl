@@ -22,6 +22,16 @@ from tqdm import tqdm
 
 from contrastive_rl_pytorch.distributed import is_distributed, AllGather
 from contrastive_rl_pytorch.c_slerp import c_slerp_plan
+from contrastive_rl_pytorch.h_bisect import (
+    LorentzIsometry,
+    h_bisect_plan,
+    hyperboloid_expmap_0,
+    hyperboloid_geodesic_dist,
+    hyperboloid_logmap_0,
+    hyperboloid_minkowski_inner,
+    lift_to_hyperboloid,
+    safe_norm
+)
 from contrastive_rl_pytorch.survival import (
     calc_survival_targets,
     squeeze_last_if_singleton,
@@ -132,73 +142,7 @@ def pairwise_euclidean_distance(embeds1, embeds2, exact = False):
     compute_mode = 'donot_use_mm_for_euclid_dist' if exact else 'use_mm_for_euclid_dist_if_necessary'
     return torch.cdist(embeds1, embeds2, p = 2., compute_mode = compute_mode)
 
-# hyperboloid (Lorentz) model - Klein et al. (2026) arXiv:2610.20009, Yang et al. (2024) HTC
-
-def safe_norm(t: Tensor) -> Tensor:
-    sq = reduce(t.square(), '... d -> ...', 'sum')
-    is_pos = sq > 0.
-    return torch.where(is_pos, torch.where(is_pos, sq, 1.).sqrt(), 0.)
-
-def lift_to_hyperboloid(x_s: Tensor, curvature = 0.5) -> Tensor:
-    # prepend time coordinate to place spatial vector on the hyperboloid
-    x_0 = (reduce(x_s.square(), '... d -> ... 1', 'sum') + 1. / curvature).sqrt()
-    return cat((x_0, x_s), dim = -1)
-
-def hyperboloid_expmap_0(u: Tensor, curvature = 0.5, max_z = 35.) -> Tensor:
-    # exponential map at the origin (uses Taylor series near zero)
-    assert curvature > 0.
-
-    z_sq = curvature * reduce(u.square(), '... d -> ... 1', 'sum')
-    near_zero = z_sq < 0.0625
-
-    z = torch.where(near_zero, 1., z_sq).sqrt().clamp(max = max_z)
-    series = 1. + z_sq * (1. / 6. + z_sq * (1. / 120. + z_sq / 5040.))
-    sinhc = torch.where(near_zero, series, z.sinh() / z)
-
-    return lift_to_hyperboloid(sinhc * u, curvature)
-
-def hyperboloid_minkowski_inner(x: Tensor, y: Tensor, *, all_pairs = False) -> Tensor:
-    # Minkowski inner product
-    eq = '... i d, ... j d -> ... i j' if all_pairs else '... d, ... d -> ...'
-    return einsum(x[..., 1:], y[..., 1:], eq) - einsum(x[..., :1], y[..., :1], eq)
-
-def hyperboloid_geodesic_dist(
-    x: Tensor,
-    y: Tensor,
-    *,
-    curvature = 0.5,
-    all_pairs = False,
-    smoothened = True,
-    eps = 1e-15
-) -> Tensor:
-    # cancellation-free hyperbolic geodesic distance
-    assert curvature > 0.
-
-    sqrt_c = math.sqrt(curvature)
-
-    def polar(h: Tensor):
-        t, s = h[..., 0], h[..., 1:]
-        r = safe_norm(s)
-        r_pos = r.clamp(min = eps)
-        return t, r, (t + r).clamp(min = eps).sqrt(), r_pos.sqrt(), s / rearrange(r_pos, '... -> ... 1')
-
-    x0, rx, ux, rx_s, x_hat = polar(x)
-    y0, ry, uy, ry_s, y_hat = polar(y)
-
-    if all_pairs:
-        chord = pairwise_euclidean_distance(x_hat, y_hat, exact = True)
-        x0, rx, ux, rx_s = (rearrange(t, '... i -> ... i 1') for t in (x0, rx, ux, rx_s))
-        y0, ry, uy, ry_s = (rearrange(t, '... j -> ... 1 j') for t in (y0, ry, uy, ry_s))
-    else:
-        chord = safe_norm(x_hat - y_hat)
-
-    radial = 0.5 * (rx - ry) * (1. + (rx + ry) / (x0 + y0).clamp(min = eps)) / (ux * uy)
-    angular = 0.5 * sqrt_c * chord * rx_s * ry_s
-
-    if smoothened:
-        angular = torch.hypot(angular, torch.full_like(angular, 10. * torch.finfo(x.dtype).eps))
-
-    return (2. / sqrt_c) * torch.hypot(radial, angular).asinh()
+# hyperboloid (Lorentz) critic layers - Klein et al. (2026) arXiv:2610.20009, Yang et al. (2024) HTC
 
 class HTCLinear(Module):
     # Hyperbolic Transformation Component (Yang et al. 2024)
@@ -532,6 +476,9 @@ class BaseContrastiveLearning(Module):
         hyperbolic_depth = 0,
         hyperbolic_energy = 'geodesic',
         rotation_dim: int | None = None,
+        lorentz_dim: int | None = None,
+        lorentz_mode = 'full',
+        lorentz_max_boost = 1.5,
         time_weight = 0.,
         sep_weight = 0.,
         goal_eps = 0.25,
@@ -541,6 +488,7 @@ class BaseContrastiveLearning(Module):
 
         has_temporal = time_weight > 0. or sep_weight > 0.
         has_rotation = exists(rotation_dim)
+        has_lorentz = exists(lorentz_dim)
         temporal_distance_type = resolve_distance_type(
             temporal_distance_type,
             use_euclidean = use_euclidean,
@@ -558,6 +506,8 @@ class BaseContrastiveLearning(Module):
         assert not (has_temporal and temporal_distance_type == 'hyperbolic' and not use_hyperbolic), 'hyperbolic temporal distance requires use_hyperbolic'
         assert not has_rotation or rotation_dim >= 1
         assert not (has_rotation and (use_euclidean or use_hyperbolic or not l2norm_embed)), 'rotation requires l2norm and cosine similarity'
+        assert not has_lorentz or lorentz_dim >= 1
+        assert not (has_lorentz and not use_hyperbolic), 'lorentz isometry requires use_hyperbolic'
 
         self.l2norm_embed = l2norm_embed
         self.use_euclidean = use_euclidean
@@ -581,17 +531,33 @@ class BaseContrastiveLearning(Module):
         self.rotation_param = Parameter(torch.zeros(rotation_dim, rotation_dim)) if has_rotation else None
         self.register_buffer('eye', torch.eye(rotation_dim) if has_rotation else None, persistent = False)
 
+        self.has_lorentz = has_lorentz
+        self.lorentz_isometry = (
+            LorentzIsometry(lorentz_dim, mode = lorentz_mode, max_boost = lorentz_max_boost)
+            if has_lorentz else None
+        )
+
     @property
     def rotation(self):
         return cayley_rotation(self.rotation_param, self.eye)
 
+    @property
+    def lorentz(self):
+        return self.lorentz_isometry
+
     def prepare_embeddings(self, embeds1, embeds2):
         if self.use_hyperbolic:
             if exists(self.phi_hyp):
-                return self.phi_hyp(embeds1), self.psi_hyp(embeds2)
+                h1, h2 = self.phi_hyp(embeds1), self.psi_hyp(embeds2)
+            else:
+                expmap = partial(hyperboloid_expmap_0, curvature = self.hyperbolic_curvature)
+                h1, h2 = expmap(embeds1), expmap(embeds2)
 
-            expmap = partial(hyperboloid_expmap_0, curvature = self.hyperbolic_curvature)
-            return expmap(embeds1), expmap(embeds2)
+            if self.has_lorentz:
+                assert h2.shape[-1] == self.lorentz_isometry.dim + 1, f'lorentz dim {self.lorentz_isometry.dim} must match spatial embed dim {h2.shape[-1] - 1}'
+                h2 = self.lorentz_isometry(h2, curvature = self.hyperbolic_curvature)
+
+            return h1, h2
 
         if self.l2norm_embed:
             embeds1, embeds2 = map(l2norm, (embeds1, embeds2))
@@ -1870,6 +1836,10 @@ class ContrastiveWorldModel(Module):
     def rotation(self):
         return self.contrastive_learn.rotation if self.contrastive_learn.has_rotation else None
 
+    @property
+    def lorentz(self):
+        return self.contrastive_learn.lorentz if self.contrastive_learn.has_lorentz else None
+
     def action_feat(self, action):
         if not self.discrete_action:
             return action.float()
@@ -1977,11 +1947,14 @@ class WorldModelPlanner:
         std_min = 1e-2,
         intermediate_weight = 0.,
         use_c_slerp = False,                # https://arxiv.org/abs/2610.20409
-        c_slerp_kwargs: dict | None = None
+        c_slerp_kwargs: dict | None = None,
+        use_h_bisect = False,               # H-Bisect (Gemini Neon et al.)
+        h_bisect_kwargs: dict | None = None
     ):
         assert horizon >= 1
         assert num_samples > num_elites >= 1
         assert num_iters >= 1
+        assert not (use_c_slerp and use_h_bisect), 'choose either use_c_slerp or use_h_bisect, not both'
 
         self.model = model
         self.horizon = horizon
@@ -1997,6 +1970,8 @@ class WorldModelPlanner:
         self.intermediate_weight = intermediate_weight
         self.use_c_slerp = use_c_slerp
         self.c_slerp_kwargs = default(c_slerp_kwargs, dict())
+        self.use_h_bisect = use_h_bisect
+        self.h_bisect_kwargs = default(h_bisect_kwargs, dict())
 
     def _score(self, latents, goal_embed):
         # (n, h + 1, d) -> (n,)
@@ -2084,7 +2059,10 @@ class WorldModelPlanner:
         goal = None,
         *,
         goal_embed = None,
-        use_c_slerp: bool | None = None
+        use_c_slerp: bool | None = None,
+        use_h_bisect: bool | None = None,
+        midpoint_fn = None,
+        cond: Tensor | None = None
     ):
         model = self.model
         device = next(model.parameters()).device
@@ -2102,23 +2080,48 @@ class WorldModelPlanner:
             goal_embed = model.encode_goal(rearrange(goal, '... -> 1 ...').to(device))[0]
 
         use_c_slerp = default(use_c_slerp, self.use_c_slerp)
+        use_h_bisect = default(use_h_bisect, self.use_h_bisect)
+        assert not (use_c_slerp and use_h_bisect), 'choose either use_c_slerp or use_h_bisect, not both'
 
-        if not use_c_slerp:
+        if not use_c_slerp and not use_h_bisect:
             actions, latents, score = self._cem(state_embed, goal_embed)
             return WorldModelPlan(actions, latents, score)
 
-        assert self.model.l2norm_embed, 'c-slerp planning requires normalized embeddings'
+        if use_h_bisect:
+            cl = model.contrastive_learn
+            assert getattr(cl, 'use_hyperbolic', False), 'h-bisect planning requires a hyperbolic contrastive critic'
+            assert not exists(cl.phi_hyp), 'h-bisect world model planning requires hyperbolic_depth = 0'
 
-        plan = c_slerp_plan(
-            state_embed,
-            goal_embed,
-            rotation = model.rotation,
-            score_fn = self._waypoint_scores,
-            **self.c_slerp_kwargs
-        )
+            curvature = cl.hyperbolic_curvature
+            hb_kwargs = dict(self.h_bisect_kwargs)
+            hb_kwargs.setdefault('curvature', curvature)
+            if exists(midpoint_fn):
+                hb_kwargs['midpoint_fn'] = midpoint_fn
+            if exists(cond):
+                hb_kwargs['cond'] = cond.to(device)
 
-        subgoal = default(plan.subgoal, plan.waypoints[-1])
-        actions, latents, score = self._cem(state_embed, subgoal)
+            plan = h_bisect_plan(
+                hyperboloid_expmap_0(state_embed, curvature = curvature),
+                hyperboloid_expmap_0(goal_embed, curvature = curvature),
+                lorentz = model.lorentz,
+                score_fn = lambda _, h_wps: self._waypoint_scores(state_embed, hyperboloid_logmap_0(h_wps, curvature = curvature)),
+                **hb_kwargs
+            )
+            subgoal = default(plan.subgoal, plan.waypoints[-1])
+            cem_goal = hyperboloid_logmap_0(subgoal, curvature = curvature)
+        else:
+            assert self.model.l2norm_embed, 'c-slerp planning requires normalized embeddings'
+
+            plan = c_slerp_plan(
+                state_embed,
+                goal_embed,
+                rotation = model.rotation,
+                score_fn = self._waypoint_scores,
+                **self.c_slerp_kwargs
+            )
+            subgoal = cem_goal = default(plan.subgoal, plan.waypoints[-1])
+
+        actions, latents, score = self._cem(state_embed, cem_goal)
 
         return WorldModelPlan(
             actions,

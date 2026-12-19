@@ -84,6 +84,7 @@ from vit_pytorch.ttt_wrapper import TTTWrapper
 from vit_pytorch.vggt import VGGT, identity, l2norm
 
 import train_microduck_apartment as tma
+from gaussian_splat import GaussianSplat
 from train_microduck_apartment import (
     CLUTTER_RANGE,
     GOAL_RADIUS,
@@ -1719,7 +1720,7 @@ def run_neural_slam(
     res = dict(
         poses_raw = poses_raw, poses_canon = poses_canon, submap_poses = submap_poses,
         canon_se2 = (float(th_align), t_align.tolist()),
-        raw_bev = raw_bev, pred_bev = pred_bev, depth = depth, sem_probs = sem_probs, cam_z = cam_z, n_loops = n_loops,
+        raw_bev = raw_bev, pred_bev = pred_bev, depth = depth, depth_conf = depth_conf, sem_probs = sem_probs, cam_z = cam_z, n_loops = n_loops,
     )
     if 'gt_pose' in scan:
         gt_xyy = scan['gt_pose'][:, [0, 1, 3]]
@@ -3187,6 +3188,8 @@ class ApartmentSLAMCLI:
         clutter_seed: int = 701,
         slam_mode: str = 'vio',
         target_frames: int = 185,
+        fit_splat: bool = False,
+        splat_steps: int = 300,
         out_dir: str = 'videos/microduck_apartment_slam/scan_out',
         device: str | None = None,
     ):
@@ -3209,9 +3212,25 @@ class ApartmentSLAMCLI:
         rec_lay = load_layout_json(json_p, clutter_seed = 0)
         m = eval_reconstructed_layout(gt_lay, rec_lay, so['map_to_gt_se2'])
         save_slam_diagnostic_plot(gt_lay, rec_lay, scan, so, m, out_p / 'slam_reconstruction.png', f'VGGT+TTT Phone-SLAM ({slam_mode}) -> Layout on {lbl}')
+        splat_path, splat_stats = None, None
+        if fit_splat:
+            ts = time.perf_counter()
+            splat = GaussianSplat.from_slam_scan(
+                so['poses_canon'], so['cam_z'], scan['imu_pr'], scan['rgb'],
+                so['depth'], so['depth_conf'], so['sem_probs'], fovy = PHONE_FOVY,
+            )
+            splat_stats = splat.fit(
+                so['poses_canon'], so['cam_z'], scan['imu_pr'], scan['rgb'],
+                so['depth'], so['depth_conf'], so['sem_probs'], fovy = PHONE_FOVY, steps = splat_steps, device = dev,
+            )
+            splat_path = str(splat.save(out_p / 'slam_splat.pt'))
+            splat_stats['elapsed_s'] = time.perf_counter() - ts
+            print(f'[3DGS] Fitted {splat_stats["num_gaussians"]} Gaussians in {splat_stats["elapsed_s"]:.1f}s | val_PSNR={splat_stats["val_psnr"]:.2f}dB -> {splat_path}', flush = True)
+
         (out_p / 'slam_meta.json').write_text(json.dumps(dict(
             target = target, apt_seed = apt_seed, slam_mode = slam_mode, map_to_gt_se2 = list(so['map_to_gt_se2']),
             ate_cm = so['ate_cm'], yaw_err_deg = so['yaw_err_deg'], n_loops = so['n_loops'], metrics = m, elapsed_s = elapsed,
+            splat_path = splat_path, splat_stats = splat_stats,
         ), indent = 2))
         print(
             f'[Scan {lbl} ({slam_mode})] {elapsed:.2f}s | ATE={so["ate_cm"]:.1f}cm ({so["yaw_err_deg"]:.1f}°, loops={so["n_loops"]}) '
@@ -3219,7 +3238,7 @@ class ApartmentSLAMCLI:
             f'| {m["rec_rooms"]}/{m["gt_rooms"]}rm {m["rec_doors"]}/{m["gt_doors"]}dr -> {json_p}',
             flush = True,
         )
-        return dict(json_path = str(json_p), py_path = str(py_p), map_to_gt_se2 = so['map_to_gt_se2'], ate_cm = so['ate_cm'], metrics = m)
+        return dict(json_path = str(json_p), py_path = str(py_p), splat_path = splat_path, splat_stats = splat_stats, map_to_gt_se2 = so['map_to_gt_se2'], ate_cm = so['ate_cm'], metrics = m)
 
     def e2e(
         self,
@@ -3227,6 +3246,8 @@ class ApartmentSLAMCLI:
         target: str = 'procedural_10000',
         apt_seed: int = 10000,
         slam_mode: str = 'vio',
+        fit_splat: bool = False,
+        splat_steps: int = 300,
         use_localizer: bool = False,
         localizer_iters: int = 1600,
         phase2_iters: int = 90,
@@ -3241,12 +3262,13 @@ class ApartmentSLAMCLI:
         dev = select_device(device)
         out_p = Path(out_dir)
         out_p.mkdir(parents = True, exist_ok = True)
-        scan_res = self.scan(ckpt = ckpt, target = target, apt_seed = apt_seed, slam_mode = slam_mode, out_dir = str(out_p / 'slam_scan'), device = str(dev))
+        scan_res = self.scan(ckpt = ckpt, target = target, apt_seed = apt_seed, slam_mode = slam_mode, fit_splat = fit_splat, splat_steps = splat_steps, out_dir = str(out_p / 'slam_scan'), device = str(dev))
 
         sim_dir = out_p / 'sim_policy'
-        print(f'\n[E2E Step 2] Training {"Vision-Only (+Localizer)" if use_localizer else "Pure-Pixel (No Localizer)"} MicroDuck strictly inside SLAM Layout ({scan_res["json_path"]})...', flush = True)
+        print(f'\n[E2E Step 2] Training {"Vision-Only (+Localizer)" if use_localizer else "Pure-Pixel (No Localizer)"} MicroDuck strictly inside SLAM Layout ({scan_res["json_path"]}, splat={scan_res.get("splat_path")})...', flush = True)
         tma.main(
             layout_path = scan_res['json_path'],
+            splat_path = scan_res.get('splat_path'),
             vision_only = True,
             use_localizer = use_localizer,
             localizer_iters = localizer_iters,
