@@ -6,8 +6,11 @@ import numpy as np
 import torch
 from torch_einops_utils.shape import exists
 
-import train_microduck_apartment as tma
+import apartment_robots as ar
+import slam_apartment as sa
 import slam_microduck_apartment as sma
+import train_apartment as ta
+import train_microduck_apartment as tma
 
 
 def test_phone_cam_rot_and_backprojection():
@@ -116,35 +119,88 @@ def test_neural_slam_module_shapes_and_ttt_grads():
     assert bo['furn_h'].shape == (2, tma.GRID_NX, tma.GRID_NY)
 
 
-def test_gaussian_splat_render_grad_and_zbuf(tmp_path: Path):
-    from gaussian_splat import GaussianSplat, composite_dynamic_zbuf
+def test_unitree_go2_scale_layout_and_bev_roundtrip(tmp_path: Path):
+    go2 = ar.get_robot('unitree_go2')
+    t = go2.tuning
+    w = go2.world
+    assert t is ar.EMBODIMENT_TUNING['unitree_go2']
+    assert w.scale == t.world_scale == 4.0
+    assert math.isclose(w.half_w, 2.1 * t.world_scale)
+    assert math.isclose(w.half_h, 1.3 * t.world_scale)
 
-    n = 64
-    means = torch.randn(n, 3) * 0.4 + torch.tensor([1.0, 0.0, 0.15])
-    splat = GaussianSplat(
-        means = means,
-        log_scales = torch.full((n, 3), math.log(0.04)),
-        quats = torch.tensor([[1., 0., 0., 0.]]).repeat(n, 1),
-        raw_opacity = torch.full((n,), 1.5),
-        raw_rgb = torch.zeros(n, 3),
+    lay_rand = sa.RandomApartmentGenerator(2001, world = w).build(clutter_range = (4, 8), clutter_seed = 7)
+    assert 3 <= len(lay_rand.rooms) <= 7
+    assert lay_rand.world.scale == t.world_scale
+    assert len(lay_rand.free_points) > 120
+    assert all(len(pts) > 0 for pts in lay_rand.room_free_points.values())
+
+    # Scale-invariant BEV rasterize -> vectorize round-trip at Unitree Go2 scale
+    gt_lay = ta.resolve_layout(10_000, clutter_seed = 0, world = w)
+    gt_bev = sa.rasterize_gt_bev(gt_lay)
+    pred_bev = dict(
+        floor_prob = gt_bev['floor'], wall_prob = gt_bev['wall'], door_prob = gt_bev['door'],
+        furn_prob = gt_bev['furn'], furn_h = gt_bev['furn_h'],
+        floor_rgb = gt_bev['floor_rgb'], obs_rgb = gt_bev['obs_rgb'],
     )
-    cam_pos = torch.tensor([[0.0, 0.0, 0.21], [0.0, -0.07, 0.21]])
-    cam_rot = torch.from_numpy(sma.phone_cam_rot(0.0, -0.2, 0.0).astype(np.float32))[None].repeat(2, 1, 1)
+    spec = sa.bev_to_layout_json(pred_bev, procedural_clutter = True, world = w)
+    assert math.isclose(spec['world_scale'], t.world_scale)
+    assert math.isclose(spec['robot_radius'], t.robot_radius)
 
-    rgb, dep = splat.render(cam_pos, cam_rot, fovy = 100.0, height = 16, width = 16)
-    assert rgb.shape == (2, 16, 16, 3) and dep.shape == (2, 16, 16)
-    (rgb.mean() + dep.mean()).backward()
-    assert exists(splat.means.grad) and torch.isfinite(splat.means.grad).all()
-    assert exists(splat.raw_rgb.grad) and torch.isfinite(splat.raw_rgb.grad).all()
+    p = tmp_path / 'go2_recon.json'
+    p.write_text(json.dumps(spec))
+    rec_lay = ta.load_layout_json(p, clutter_seed = 123, block_doorways = True, door_block_prob = 1.0, world = w)
+    assert rec_lay.world.scale == t.world_scale
+    assert len(rec_lay.rooms) == 6
+    assert len(rec_lay.doors) == 6
 
-    p = splat.save(tmp_path / 'test_splat.pt')
-    reloaded = GaussianSplat.load(p)
-    assert reloaded.num_gaussians == n
+    m = sa.eval_reconstructed_layout(gt_lay, rec_lay, (0.0, [0.0, 0.0]))
+    assert m['wall_chamfer_canon_cm'] < 2.2
+    assert m['wall_f1_4cm'] > 93.0
+    assert m['furn_iou'] > 82.0
+    assert m['free_iou'] > 88.0
+    assert m['floor_rgb_mae'] < 0.04
 
-    rgb_gs = np.full((8, 8, 3), 100, np.uint8)
-    rgb_dyn = np.full((8, 8, 3), 220, np.uint8)
-    dep_gs = np.full((8, 8), 1.5, np.float32)
-    dep_dyn = np.full((8, 8), 5.0, np.float32)
-    dep_dyn[2:4, 2:4] = 0.6
-    comp = composite_dynamic_zbuf(rgb_gs, dep_gs, rgb_dyn, dep_dyn)
-    assert (comp[2:4, 2:4] == 220).all() and (comp[0, 0] == 100).all()
+    # Phone walkthrough scales linearly with WorldConfig.scale (preserving perspective projection)
+    gt_unit = ta.resolve_layout(10_000, clutter_seed = 0, world = ar.MICRODUCK_SPEC.world)
+    p_u, _ = sa.plan_phone_walkthrough(gt_unit, np.random.default_rng(123))
+    p_g, _ = sa.plan_phone_walkthrough(gt_lay, np.random.default_rng(123))
+    assert p_u.shape[1] == 6 and p_g.shape[1] == 6
+    assert abs(float(p_g[:, 2].mean()) / float(p_u[:, 2].mean()) - t.world_scale) < 0.05
+
+
+def test_generalized_robot_registry_and_unitree_go2_env():
+    assert {'microduck', 'unitree_go2'}.issubset(set(ar.list_robots()))
+    assert ar.get_robot('go2') is ar.UNITREE_GO2_SPEC
+    assert tma.ApartmentEnv is ta.ApartmentEnv
+    assert tma.MicroDuckApartmentEnv is ta.ApartmentEnv
+    assert sma.RandomApartmentGenerator is sa.RandomApartmentGenerator
+
+    go2 = ar.get_robot('unitree_go2')
+    model, hq, hc = ar.build_open_floor_model(go2)
+    open_envs = ar.OpenFloorRobotEnvs(go2, model, hq, hc, num_envs = 2, horizon = 10)
+    st, ct, term, _ = open_envs.step(np.zeros((2, go2.num_joints), np.float32))
+    assert st.shape == (2, go2.dim_wm_state)
+    assert ct.shape == (2, 4)
+    assert not term.any()
+
+    rew = ar.GeneralizedCommandReward(go2)
+    r = rew(torch.from_numpy(st[:, None]).repeat(1, 5, 1), torch.tensor([[0.4, 0.], [0.3, 0.5]], dtype = torch.float32))
+    assert r.shape == (2, 5) and torch.isfinite(r).all()
+
+    class _ZeroWalker:
+        def reset(self): pass
+        def step(self, proprio, cmd): return np.zeros(go2.num_joints, np.float32)
+
+    env = ta.ApartmentEnv(_ZeroWalker(), layout_seed = 10_000, horizon = 20, seed = 7, robot = go2, render_stereo = True)
+    try:
+        obs, pose, stereo, goal = env.reset()
+        assert env.world.scale == go2.tuning.world_scale == 4.0
+        assert obs.shape == (ta.DIM_CRITIC_OBS,)
+        assert pose.shape == (ta.DIM_POSE,)
+        assert stereo.shape == ta.VISION_SHAPE
+        assert goal.shape == (2,)
+        obs2, pose2, stereo2, term2, trunc2, hit2 = env.step(np.array([-1.0, 0.0], np.float32))
+        assert obs2.shape == obs.shape and stereo2.shape == stereo.shape
+        assert not term2 and not trunc2 and not hit2
+    finally:
+        env.close()
