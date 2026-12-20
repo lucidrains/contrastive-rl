@@ -133,10 +133,13 @@ NUM_JOINTS, TRUNK_BODY, DIM_PROPRIO = DEFAULT_ROBOT.num_joints, 1, DEFAULT_ROBOT
 VX_MAX, W_MAX = _DEFAULT_TUNING.vx_max, _DEFAULT_TUNING.w_max
 
 HALF_W, HALF_H = DEFAULT_WORLD.half_w, DEFAULT_WORLD.half_h
+OFFICE_HALF_W, OFFICE_HALF_H = 2.60, 1.60
 POS_SCALE = DEFAULT_WORLD.pos_scale
 WALL_THICK, WALL_HEIGHT = DEFAULT_WORLD.wall_thick, DEFAULT_WORLD.wall_height
 ROBOT_RADIUS, GOAL_RADIUS, GOAL_SCALE = DEFAULT_WORLD.robot_radius, DEFAULT_WORLD.goal_radius, DEFAULT_WORLD.goal_scale
 CLUTTER_RANGE = (10, 16)
+OFFICE_CLUTTER_RANGE = (8, 12)
+ONE_WAY_GATE_CAP = 12
 DOOR_VIS_RANGE, DOOR_VIS_FOV_TAN = DEFAULT_WORLD.door_vis_range, math.tan(math.radians(44.))
 VIS_RAY_GROUPS = np.array([1, 0, 0, 0, 0, 1], np.uint8)
 
@@ -159,7 +162,7 @@ RAY_GROUPS = np.array([1, 0, 0, 0, 1, 1], np.uint8)
 POOL_SPECS = (
     ('walls',           64,  'wall', 'box',      '0.05 0.05 0.05',  'mocap',  {}),
     ('floor_patches',   16,  'fp',   'box',      '0.05 0.05 0.002', 'static', {}),
-    ('vis_boxes',       112, 'vb',   'box',      '0.05 0.05 0.05',  'static', {}),
+    ('vis_boxes',       144, 'vb',   'box',      '0.05 0.05 0.05',  'static', {}),
     ('vis_cyls',        36,  'vc',   'cylinder', '0.05 0.05',       'static', {}),
     ('col_boxes',       36,  'cb',   'box',      '0.05 0.05 0.05',  'mocap',  dict(grp = '4')),
     ('col_cyls',        14,  'cc',   'cylinder', '0.05 0.05',       'mocap',  dict(grp = '4')),
@@ -254,6 +257,76 @@ class Doorway(NamedTuple):
     width: float
     rooms: tuple[str, str]
     blockable: bool = True
+    one_way: int = 0           # 0 = two-way, +1 = rooms[0] -> rooms[1], -1 = rooms[1] -> rooms[0]
+
+class _OneWayGate(NamedTuple):
+    door: Doorway
+    from_room: str
+    nx: float
+    ny: float
+    bid: int
+    mid: int
+
+def door_one_way_spec(door: Doorway, rooms: dict[str, tuple[float, float, float, float]]) -> tuple[str, str, float, float] | None:
+    if door.one_way == 0 or not all(r in rooms for r in door.rooms):
+        return None
+
+    from_r, to_r = door.rooms if door.one_way > 0 else door.rooms[::-1]
+    diff = room_center(rooms[to_r]) - room_center(rooms[from_r])
+
+    if door.axis == 'x':
+        return from_r, to_r, 0., (1. if diff[1] >= 0. else -1.)
+
+    return from_r, to_r, (1. if diff[0] >= 0. else -1.), 0.
+
+def _directed_adj_from_doors(rooms: dict, doors: tuple[Doorway, ...]) -> dict[str, tuple[str, ...]]:
+    adj: dict[str, list[str]] = {rn: [] for rn in rooms}
+    for d in doors:
+        a, b = d.rooms
+        if a in adj and b in adj:
+            if d.one_way >= 0 and b not in adj[a]:
+                adj[a].append(b)
+            if d.one_way <= 0 and a not in adj[b]:
+                adj[b].append(a)
+    return {k: tuple(v) or (k,) for k, v in adj.items()}
+
+def _directed_shortest_hops(adj: dict[str, tuple[str, ...]]) -> dict[str, dict[str, int]]:
+    out = {}
+    for src in adj:
+        dist, q = {src: 0}, deque([src])
+        while q:
+            u = q.popleft()
+            for v in adj.get(u, ()):
+                if v not in dist:
+                    dist[v] = dist[u] + 1
+                    q.append(v)
+        out[src] = dist
+    return out
+
+def _add_one_way_floor_markers(pools: dict[str, list[Geom]], rooms: dict, doors: tuple[Doorway, ...], *, world: WorldConfig = DEFAULT_WORLD):
+    """Green entry arrows and crimson exit threshold bars for one-way doorways."""
+    s = world.scale
+    vb = pools['vis_boxes']
+    green, red = (0.14, 0.78, 0.36, 1.), (0.86, 0.22, 0.18, 1.)
+
+    for d in doors:
+        spec = door_one_way_spec(d, rooms)
+        if not exists(spec) or len(vb) + 4 > POOL_CAP['vis_boxes']:
+            continue
+
+        _, _, nx, ny = spec
+        ang = math.atan2(ny, nx)
+        hx, hy = d.cx - 0.075 * s * nx, d.cy - 0.075 * s * ny
+        bar_sz = (0.46 * d.width, 0.020 * s, 0.0022 * s) if d.axis == 'x' else (0.020 * s, 0.46 * d.width, 0.0022 * s)
+
+        vb.append(Geom('box', d.cx - 0.17 * s * nx, d.cy - 0.17 * s * ny, 0.0042 * s, (0.085 * s, 0.022 * s, 0.0022 * s), ang, green, 'one_way_arrow'))
+
+        for sgn in (-1., 1.):
+            cx = hx - 0.032 * s * nx - sgn * 0.032 * s * ny
+            cy = hy - 0.032 * s * ny + sgn * 0.032 * s * nx
+            vb.append(Geom('box', cx, cy, 0.0044 * s, (0.052 * s, 0.018 * s, 0.0022 * s), ang - sgn * 0.785, green, 'one_way_arrow'))
+
+        vb.append(Geom('box', d.cx + 0.075 * s * nx, d.cy + 0.075 * s * ny, 0.0044 * s, bar_sz, 0., red, 'one_way_stop'))
 
 def room_center(box: tuple[float, float, float, float]) -> np.ndarray:
     x0, x1, y0, y1 = box
@@ -308,13 +381,14 @@ def obstacle_clearance(pts: np.ndarray, packed: tuple) -> np.ndarray:
     return min_d
 
 def flood_fill(grid: np.ndarray, start: tuple[int, int], visited: np.ndarray) -> list[tuple[int, int]]:
+    nx_max, ny_max = grid.shape
     comp, queue = [], deque([start])
     visited[start] = True
     while queue:
         cx, cy = queue.popleft()
         comp.append((cx, cy))
         for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
-            if 0 <= nx < GRID_NX and 0 <= ny < GRID_NY and grid[nx, ny] and not visited[nx, ny]:
+            if 0 <= nx < nx_max and 0 <= ny < ny_max and grid[nx, ny] and not visited[nx, ny]:
                 visited[nx, ny] = True
                 queue.append((nx, ny))
     return comp
@@ -337,10 +411,10 @@ def nearest_free(grid: np.ndarray, target_xy: np.ndarray, world: WorldConfig = D
     return pts[int(np.argmin(((pts - target_xy[None]) ** 2).sum(-1)))]
 
 def free_space_grid(rooms: dict[str, tuple[float, float, float, float]], packed: tuple, world: WorldConfig = DEFAULT_WORLD):
-    xs, ys = world.grid_xy(np.arange(GRID_NX, dtype = np.float32), np.arange(GRID_NY, dtype = np.float32))
+    xs, ys = world.grid_xy(np.arange(world.grid_nx, dtype = np.float32), np.arange(world.grid_ny, dtype = np.float32))
     gx, gy = np.meshgrid(xs, ys, indexing = 'ij')
     in_fp = np.logical_or.reduce([in_box(gx, gy, box, 0.5 * world.wall_thick + 0.015 * world.scale) for box in rooms.values()])
-    clear = obstacle_clearance(np.stack((gx.ravel(), gy.ravel()), -1), packed).reshape(GRID_NX, GRID_NY)
+    clear = obstacle_clearance(np.stack((gx.ravel(), gy.ravel()), -1), packed).reshape(world.grid_nx, world.grid_ny)
     return gx, gy, largest_component(in_fp & (clear >= world.robot_radius + 0.045 * world.scale))
 
 @dataclass
@@ -378,6 +452,14 @@ class Layout:
     @property
     def blockable_doors(self) -> tuple[int, ...]:
         return tuple(i for i, d in enumerate(self.doors) if d.blockable)
+
+    @property
+    def one_way_doors(self) -> tuple[int, ...]:
+        return tuple(i for i, d in enumerate(self.doors) if d.one_way != 0)
+
+    @property
+    def two_way_doors(self) -> tuple[int, ...]:
+        return tuple(i for i, d in enumerate(self.doors) if d.one_way == 0)
 
 def _add_door_blocker(pools: dict[str, list[Geom]], door: Doorway, door_idx: int, rng: np.random.Generator, *, world: WorldConfig = DEFAULT_WORLD) -> bool:
     if len(pools['col_boxes']) >= POOL_CAP['col_boxes']:
@@ -520,8 +602,8 @@ def populate_procedural_clutter(
             continue
 
         r_pad = rad + clr_bfs + world.grid_res
-        ix0, ix1 = max(0, int(math.floor((cx - r_pad + world.half_w) / world.grid_res))), min(GRID_NX - 1, int(math.ceil((cx + r_pad + world.half_w) / world.grid_res)))
-        iy0, iy1 = max(0, int(math.floor((cy - r_pad + world.half_h) / world.grid_res))), min(GRID_NY - 1, int(math.ceil((cy + r_pad + world.half_h) / world.grid_res)))
+        ix0, ix1 = max(0, int(math.floor((cx - r_pad + world.half_w) / world.grid_res))), min(world.grid_nx - 1, int(math.ceil((cx + r_pad + world.half_w) / world.grid_res)))
+        iy0, iy1 = max(0, int(math.floor((cy - r_pad + world.half_h) / world.grid_res))), min(world.grid_ny - 1, int(math.ceil((cy + r_pad + world.half_h) / world.grid_res)))
 
         test_grid = cur_grid.copy()
         px_g, py_g = gx[ix0:ix1 + 1, iy0:iy1 + 1], gy[ix0:ix1 + 1, iy0:iy1 + 1]
@@ -582,7 +664,7 @@ def layout_from_spec(
         base_rgba = tuple(w.get('rgba', (0.78, 0.74, 0.68, 1.)))
         rgba = tuple(round(clamp(float(base_rgba[i]) + float(wall_shift[i]) + float(dr_rng.uniform(-0.03, 0.03)), 0.18, 0.95), 3) for i in range(3)) + (1.0,) if use_dr else base_rgba
         pools['walls'].append(Geom('box', f(w, 'cx') * ratio, f(w, 'cy') * ratio, hh, (f(w, 'sx') * ratio, f(w, 'sy') * ratio, hh), f(w, 'yaw'), rgba, 'outer_wall' if w.get('outer') else 'wall'))
-    doors = tuple(Doorway(str(d['axis']), f(d, 'cx') * ratio, f(d, 'cy') * ratio, f(d, 'width') * ratio, tuple(d.get('rooms', ('', ''))), bool(d.get('blockable', True))) for d in spec.get('doors', ()))
+    doors = tuple(Doorway(str(d['axis']), f(d, 'cx') * ratio, f(d, 'cy') * ratio, f(d, 'width') * ratio, tuple(d.get('rooms', ('', ''))), bool(d.get('blockable', True)), int(d.get('one_way', 0))) for d in spec.get('doors', ()))
     for fn in spec.get('furniture', ()):
         if use_dr and dr_rng.random() < 0.15:
             continue
@@ -635,12 +717,14 @@ def layout_from_spec(
         rooms, pools, doors, brng,
         block_doorways = block_doorways, door_block_prob = door_block_prob, forced_block_door = forced_block_door, world = wcfg,
     )
+    if any(d.one_way != 0 for d in doors):
+        _add_one_way_floor_markers(pools, rooms, doors, world = wcfg)
     free_grid = None
     if bool(spec.get('procedural_clutter', False)) and not spec.get('clutter'):
         clutter_range = tuple(int(v) for v in spec.get('clutter_range', CLUTTER_RANGE))
         door_pts = [np.array([d.cx, d.cy], np.float32) for d in doors]
         free_grid = populate_procedural_clutter(rooms, pools, door_pts, np.random.default_rng(int(cseed)), clutter_range, world = wcfg)
-    adj = {k: tuple(v) for k, v in spec['adj'].items()} if 'adj' in spec else None
+    adj = _directed_adj_from_doors(rooms, doors) if any(d.one_way != 0 for d in doors) else ({k: tuple(v) for k, v in spec['adj'].items()} if 'adj' in spec else None)
     return Layout(rooms = rooms, pools = pools, adj = adj, free_grid = free_grid, doors = doors, blocked_doors = blocked_doors, door_mask = door_mask, world = wcfg)
 
 def load_layout_json(
@@ -653,12 +737,14 @@ def load_layout_json(
         door_block_prob = door_block_prob, forced_block_door = forced_block_door, world = world,
     )
 
-def resolve_layout(layout_seed: int, layout_path: str | None = None, clutter_seed: int | None = None, *, aliased_maze: bool = False, world: WorldConfig = DEFAULT_WORLD, **kw) -> Layout:
+def resolve_layout(layout_seed: int, layout_path: str | None = None, clutter_seed: int | None = None, *, aliased_maze: bool = False, office: bool = False, one_way_doors: bool = False, world: WorldConfig = DEFAULT_WORLD, **kw) -> Layout:
     if exists(layout_path):
         return load_layout_json(Path(layout_path), clutter_seed = clutter_seed, world = world, **kw)
     if aliased_maze:
         return _AliasedGridMaze(world = world).build(**kw)
-    return _ProceduralApartment(layout_seed, world = world).build(CLUTTER_RANGE, clutter_seed, **kw)
+    if office:
+        return _OfficeSpace(layout_seed, world = world).build(OFFICE_CLUTTER_RANGE, clutter_seed, one_way_doors = one_way_doors, **kw)
+    return _ProceduralApartment(layout_seed, world = world).build(CLUTTER_RANGE, clutter_seed, one_way_doors = one_way_doors, **kw)
 
 # perceptually aliased 5x3 identical-room grid maze (negative control for memoryless localization)
 
@@ -935,15 +1021,19 @@ class _ProceduralApartment:
     def _populate_clutter(self, crng: np.random.Generator, num_clutter_range: tuple[int, int]) -> np.ndarray:
         return populate_procedural_clutter(self.rooms, self.pools, self.door_pts, crng, num_clutter_range, world = self.world)
 
+    ONE_WAY_MAP: dict[int, int] = {0: 1, 1: -1, 2: 1, 3: -1}
+
     def build(
         self, num_clutter_range: tuple[int, int], clutter_seed: int | None,
-        *, block_doorways: bool = False, door_block_prob: float = 0.8, forced_block_door: int | None = None,
+        *, block_doorways: bool = False, door_block_prob: float = 0.8, forced_block_door: int | None = None, one_way_doors: bool = False,
     ) -> Layout:
         self._build_shell()
         self._furnish()
+        if one_way_doors:
+            self.doors = [d._replace(one_way = self.ONE_WAY_MAP.get(i, 0)) for i, d in enumerate(self.doors)]
         s = self.world.scale
         if abs(s - 1.0) > 1e-6:
-            self.rooms = {rn: (b[0] * s, b[1] * s, b[2] * s, b[3] * s) for rn, b in self.rooms.items()}
+            self.rooms = {rn: tuple(v * s for v in b) for rn, b in self.rooms.items()}
             self.pools = {k: [scale_geom(g, s) for g in gs] for k, gs in self.pools.items()}
             self.doors = [scale_doorway(d, s) for d in self.doors]
             self.door_pts = [p * s for p in self.door_pts]
@@ -953,10 +1043,149 @@ class _ProceduralApartment:
             self.rooms, self.pools, doors, brng,
             block_doorways = block_doorways, door_block_prob = door_block_prob, forced_block_door = forced_block_door, world = self.world,
         )
+        if one_way_doors:
+            _add_one_way_floor_markers(self.pools, self.rooms, doors, world = self.world)
+        adj = _directed_adj_from_doors(self.rooms, doors) if (one_way_doors or type(self) is not _ProceduralApartment) else PROC_ADJ
         return Layout(
-            rooms = self.rooms, pools = self.pools, adj = PROC_ADJ, free_grid = self._populate_clutter(crng, num_clutter_range),
+            rooms = self.rooms, pools = self.pools, adj = adj, free_grid = self._populate_clutter(crng, num_clutter_range),
             doors = doors, blocked_doors = blocked_doors, door_mask = door_mask, world = self.world,
         )
+
+# 6-zone modern office floor plan (5.0m x 3.04m canonical, ~1.7x apartment area) with outer-ring one-way badge gates
+
+OFFICE_FLOOR_PAL = dict(
+    reception = (0.62, 0.56, 0.48, 1.), open_office = (0.42, 0.48, 0.56, 1.), conference = (0.38, 0.42, 0.48, 1.),
+    eng_lab = (0.56, 0.59, 0.61, 1.), lounge = (0.55, 0.50, 0.44, 1.), pantry = (0.68, 0.66, 0.60, 1.),
+)
+
+class _OfficeSpace(_ProceduralApartment):
+    """6-zone office: open_office -> conference -> eng_lab (N), reception <- lounge <- pantry (S), central two-way lounge <-> conference."""
+    ONE_WAY_MAP: dict[int, int] = {0: 1, 1: 1, 2: 1, 3: -1, 4: -1, 5: -1}
+
+    def __init__(self, seed: int, world: WorldConfig | None = None):
+        super().__init__(seed, world = default(world, lambda: DEFAULT_WORLD.with_extent(OFFICE_HALF_W, OFFICE_HALF_H)))
+
+    def _build_shell(self):
+        rng, ht, hh = self.rng, 0.5 * WALL_THICK, 0.5 * WALL_HEIGHT
+        mx0, mx1, my0, my1 = -2.50, 2.50, -1.52, 1.52
+        x_l, x_r, y_m = float(rng.uniform(-0.90, -0.82)), float(rng.uniform(0.82, 0.90)), float(rng.uniform(-0.04, 0.04))
+        wall_c, out_c = (0.84, 0.85, 0.86, 1.), (0.76, 0.78, 0.80, 1.)
+        self.sofa_c, self.sofa_d = (0.24, 0.38, 0.52, 1.), (0.18, 0.29, 0.40, 1.)
+        self.wood_c, self.dwood_c = (0.62, 0.46, 0.30, 1.), (0.34, 0.27, 0.22, 1.)
+        self.desk_c, self.metal_c = (0.88, 0.87, 0.84, 1.), (0.24, 0.26, 0.30, 1.)
+
+        self.canon = dict(
+            reception = (mx0 + ht, x_l - ht, my0 + ht, y_m - ht), open_office = (mx0 + ht, x_l - ht, y_m + ht, my1 - ht),
+            conference = (x_l + ht, x_r - ht, y_m + ht, my1 - ht), eng_lab = (x_r + ht, mx1 - ht, y_m + ht, my1 - ht),
+            lounge = (x_l + ht, x_r - ht, my0 + ht, y_m - ht), pantry = (x_r + ht, mx1 - ht, my0 + ht, y_m - ht),
+        )
+        def seg(axis: str, coord: float, a: float, b: float, rgba: tuple, kind: str) -> Geom:
+            mid, half = 0.5 * (a + b), 0.5 * (b - a)
+            if axis == 'x':
+                return self.box(mid, coord, hh, half, ht, hh, 0., rgba, kind)
+            return self.box(coord, mid, hh, ht, half, hh, 0., rgba, kind)
+
+        walls = [
+            seg('y', mx0, my0 - ht, my1 + ht, out_c, 'outer_wall'),
+            seg('y', mx1, my0 - ht, my1 + ht, out_c, 'outer_wall'),
+            seg('x', my0, mx0 - ht, mx1 + ht, out_c, 'outer_wall'),
+            seg('x', my1, mx0 - ht, mx1 + ht, out_c, 'outer_wall'),
+        ]
+        door_specs = (
+            ('x', y_m, mx0, x_l, rng.uniform(mx0 + 0.58, x_l - 0.56), 0.66, ('reception', 'open_office')),
+            ('y', x_l, y_m, my1, rng.uniform(y_m + 0.54, my1 - 0.54), 0.64, ('open_office', 'conference')),
+            ('y', x_r, y_m, my1, rng.uniform(y_m + 0.54, my1 - 0.54), 0.64, ('conference', 'eng_lab')),
+            ('x', y_m, x_r, mx1, rng.uniform(x_r + 0.56, mx1 - 0.58), 0.66, ('pantry', 'eng_lab')),
+            ('y', x_r, my0, y_m, rng.uniform(my0 + 0.54, y_m - 0.54), 0.64, ('lounge', 'pantry')),
+            ('y', x_l, my0, y_m, rng.uniform(my0 + 0.54, y_m - 0.54), 0.64, ('reception', 'lounge')),
+            ('x', y_m, x_l, x_r, rng.uniform(x_l + 0.54, x_r - 0.54), 0.66, ('lounge', 'conference')),
+        )
+        for axis, coord, lo, hi, dc, dw, drooms in door_specs:
+            d0 = max(lo + 0.10, float(dc) - 0.5 * dw)
+            d1 = min(hi - 0.10, float(dc) + 0.5 * dw)
+            walls.extend(seg(axis, coord, a, b, wall_c, 'wall') for a, b in ((lo, d0), (d1, hi)) if b - a > 0.06)
+            px, py = (0.5 * (d0 + d1), coord) if axis == 'x' else (coord, 0.5 * (d0 + d1))
+            self.door_pts.append(np.array([self.fx * px, self.fy * py], np.float32))
+            self.doors.append(Doorway(axis, float(self.fx * px), float(self.fy * py), float(d1 - d0), drooms, True))
+
+        self.pools['walls'] = walls
+        self.rooms = {rn: (*sorted((self.fx * x0, self.fx * x1)), *sorted((self.fy * y0, self.fy * y1))) for rn, (x0, x1, y0, y1) in self.canon.items()}
+        self.pools['floor_patches'] = [
+            Geom('box', 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.0015, (0.5 * (x1 - x0) + 0.01, 0.5 * (y1 - y0) + 0.01, 0.0015), 0., OFFICE_FLOOR_PAL[rn])
+            for rn, (x0, x1, y0, y1) in self.rooms.items()
+        ]
+
+    def _add_desk(self, cx: float, cy: float, sx: float, sy: float) -> bool:
+        if not self.place('box', cx, cy, sx, sy, door_pad = 0.28, gap = 0.08):
+            return False
+
+        vb, vc = self.pools['vis_boxes'], self.pools['vis_cyls']
+        h, leg_hh = 0.175, 0.0805
+        vb.append(self.box(cx, cy, h, sx, sy, 0.014, 0., self.desk_c))
+        vc.extend(self.cyl(cx + lx * (sx - 0.025), cy + ly * (sy - 0.025), leg_hh, 0.014, leg_hh, self.metal_c) for lx in (-1., 1.) for ly in (-1., 1.))
+        vb.extend(self.box(cx + dx_m, cy + sy * 0.42, h + 0.052, min(0.08, sx * 0.30), 0.012, 0.042, 0., (0.12, 0.14, 0.18, 1.)) for dx_m in (-sx * 0.36, sx * 0.36))
+        return True
+
+    def _furnish(self):
+        vb, vc, fp = self.pools['vis_boxes'], self.pools['vis_cyls'], self.pools['floor_patches']
+
+        # reception
+        rx0, rx1, ry0, ry1 = self.canon['reception']
+        rmx, rmy = 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)
+        fp.append(self.box(rmx - 0.08, ry0 + 0.36, 0.004, 0.34, 0.22, 0.002, 0., (0.28, 0.36, 0.46, 1.)))
+        self.add_cabinet(rmx - 0.06, ry0 + 0.16, 0.34, 0.11, 0.21, self.wood_c, top_c = self.desk_c, accent = (0.14, 0.16, 0.20, 1.))
+        if self.place('box', rx0 + 0.16, rmy + 0.10, 0.13, 0.34, door_pad = 0.28):
+            vb.append(self.box(rx0 + 0.16, rmy + 0.10, 0.065, 0.13, 0.34, 0.065, 0., self.sofa_c))
+            vb.append(self.box(rx0 + 0.065, rmy + 0.10, 0.14, 0.04, 0.34, 0.08, 0., self.sofa_d))
+        if self.place('cyl', rx0 + 0.15, ry0 + 0.15, 0.085, 0.085):
+            vc.append(self.cyl(rx0 + 0.15, ry0 + 0.15, 0.065, 0.065, 0.065, (0.72, 0.42, 0.26, 1.)))
+            vc.append(self.cyl(rx0 + 0.15, ry0 + 0.15, 0.175, 0.085, 0.075, (0.20, 0.52, 0.28, 1.)))
+
+        # open_office
+        ox0, ox1, oy0, oy1 = self.canon['open_office']
+        self._add_desk(ox0 + 0.40, oy1 - 0.22, 0.28, 0.13)
+        self._add_desk(0.5 * (ox0 + ox1) + 0.06, 0.5 * (oy0 + oy1) + 0.04, 0.26, 0.13)
+        self.add_cabinet(ox0 + 0.14, oy0 + 0.24, 0.10, 0.16, 0.22, self.metal_c, top_c = (0.74, 0.76, 0.78, 1.))
+
+        # conference
+        cx0, cx1, cy0, cy1 = self.canon['conference']
+        cmx, cmy = 0.5 * (cx0 + cx1), 0.5 * (cy0 + cy1) + 0.02
+        fp.append(self.box(cmx, cmy, 0.004, 0.52, 0.36, 0.002, 0., (0.30, 0.36, 0.44, 1.)))
+        if self.add_table(cmx, cmy, 0.34, 0.18, 0.175, self.wood_c, accent = False):
+            for sx_c, sy_c in ((-0.20, -0.28), (-0.20, 0.28), (0.20, -0.28), (0.20, 0.28)):
+                if self.place('cyl', cmx + sx_c, cmy + sy_c, 0.075, 0.075, door_pad = 0.26, gap = 0.04):
+                    vc.append(self.cyl(cmx + sx_c, cmy + sy_c, 0.05, 0.015, 0.05, self.metal_c))
+                    vc.append(self.cyl(cmx + sx_c, cmy + sy_c, 0.10, 0.07, 0.016, self.sofa_c))
+        self.add_cabinet(cmx, cy1 - 0.11, 0.34, 0.085, 0.16, self.dwood_c, accent = (0.10, 0.12, 0.16, 1.))
+
+        # eng_lab
+        ex0, ex1, ey0, ey1 = self.canon['eng_lab']
+        emx, emy = 0.5 * (ex0 + ex1), 0.5 * (ey0 + ey1)
+        self._add_desk(emx - 0.10, ey1 - 0.20, 0.32, 0.13)
+        for j, ry_s in enumerate((emy + 0.22, emy - 0.14)):
+            if self.place('box', ex1 - 0.16, ry_s, 0.12, 0.13, door_pad = 0.28):
+                led = (0.16, 0.86, 0.72, 1.) if j == 0 else (0.30, 0.72, 0.96, 1.)
+                vb.append(self.box(ex1 - 0.16, ry_s, 0.16, 0.12, 0.13, 0.16, 0., (0.16, 0.18, 0.22, 1.)))
+                vb.append(self.box(ex1 - 0.28, ry_s, 0.22, 0.008, 0.09, 0.012, 0., led))
+                vb.append(self.box(ex1 - 0.28, ry_s, 0.16, 0.008, 0.09, 0.012, 0., (0.24, 0.88, 0.42, 1.)))
+
+        # lounge
+        lx0, lx1, ly0, ly1 = self.canon['lounge']
+        lmx, lmy = 0.5 * (lx0 + lx1), 0.5 * (ly0 + ly1)
+        fp.append(self.box(lmx, lmy, 0.004, 0.48, 0.34, 0.002, 0., (0.64, 0.42, 0.32, 1.)))
+        if self.place('box', lmx, ly0 + 0.18, 0.40, 0.14, door_pad = 0.28):
+            vb.append(self.box(lmx, ly0 + 0.18, 0.065, 0.40, 0.14, 0.065, 0., self.sofa_c))
+            vb.append(self.box(lmx, ly0 + 0.08, 0.14, 0.40, 0.045, 0.085, 0., self.sofa_d))
+        self.add_table(lmx, lmy + 0.02, 0.22, 0.14, 0.115, self.wood_c)
+
+        # pantry
+        px0, px1, py0, py1 = self.canon['pantry']
+        pmx, pmy = 0.5 * (px0 + px1), 0.5 * (py0 + py1)
+        self.add_cabinet(pmx - 0.16, py0 + 0.12, 0.36, 0.10, 0.20, (0.88, 0.86, 0.82, 1.), top_c = (0.34, 0.36, 0.38, 1.), accent = (0.22, 0.20, 0.22, 1.))
+        self.add_cabinet(px1 - 0.15, py0 + 0.15, 0.12, 0.12, 0.34, (0.82, 0.86, 0.90, 1.))
+        if self.place('cyl', pmx + 0.06, pmy + 0.06, 0.16, 0.16, door_pad = 0.28, gap = 0.08):
+            vc.append(self.cyl(pmx + 0.06, pmy + 0.06, 0.08, 0.025, 0.08, self.metal_c))
+            vc.append(self.cyl(pmx + 0.06, pmy + 0.06, 0.165, 0.16, 0.014, self.desk_c))
 
 # mujoco environment & vectorized workers
 
@@ -998,8 +1227,8 @@ def set_geom_bounds(model: mujoco.MjModel, gid: int, size, rbound: float, aabb):
     if bid > 0 and model.body_bvhnum[bid] == 1 and int(model.body_bvhadr[bid]) >= 0:
         model.bvh_aabb[int(model.body_bvhadr[bid])] = [0., 0., 0., *aabb]
 
-def build_apartment_model(robot: RobotSpec = DEFAULT_ROBOT) -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarray]:
-    add, world = ET.SubElement, robot.world
+def build_apartment_model(robot: RobotSpec = DEFAULT_ROBOT, *, world: WorldConfig | None = None) -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarray]:
+    add, world = ET.SubElement, default(world, robot.world)
     s = world.scale
     xml_p, meshdir, scene_xml = robot.resolve_assets()
     root = ET.parse(str(xml_p)).getroot()
@@ -1040,6 +1269,12 @@ def build_apartment_model(robot: RobotSpec = DEFAULT_ROBOT) -> tuple[mujoco.MjMo
                 add(body, 'freejoint', name = f'{nm}_j')
                 add(body, 'geom', pos = '0 0 0', mass = f'{mass:.4f}', friction = kw['fric'], solref = '0.008 0.6', contype = '1', conaffinity = '1', **attrs)
 
+    ow_gate_names = [f'owg_{k}' for k in range(ONE_WAY_GATE_CAP)]
+    ow_sz = _scale_sz('0.25 0.02 0.12')
+    for nm in ow_gate_names:
+        body = add(wb, 'body', name = f'{nm}_b', mocap = 'true', pos = f'0 0 {world.park_z:.3f}', quat = '1 0 0 0')
+        add(body, 'geom', name = nm, type = 'box', size = ow_sz, pos = '0 0 0', rgba = '0.88 0.18 0.16 0.92', contype = '1', conaffinity = '1', group = '0')
+
     t = robot.tuning
     pitch = math.radians(-t.cam_elev_deg)
     xyaxes = f'0 -1 0 {math.sin(pitch):.6f} 0 {math.cos(pitch):.6f}'
@@ -1057,8 +1292,11 @@ def build_apartment_model(robot: RobotSpec = DEFAULT_ROBOT) -> tuple[mujoco.MjMo
 
     id_of = lambda obj, nm: mujoco.mj_name2id(model, obj, nm)
     pool_ids = {k: [id_of(mujoco.mjtObj.mjOBJ_GEOM, n) for n in ns] for k, ns in pools.items()}
+    ow_gate_ids = [id_of(mujoco.mjtObj.mjOBJ_GEOM, n) for n in ow_gate_names]
+    pool_ids['one_way_gates'] = ow_gate_ids
+    pool_ids['one_way_gate_gids'] = set(ow_gate_ids)
     stereo_bid = id_of(mujoco.mjtObj.mjOBJ_BODY, 'stereo_rig')
-    obs_gids = {g for k in COLLIDE_KEYS for g in pool_ids[k]}
+    obs_gids = {g for k in COLLIDE_KEYS for g in pool_ids[k]} | set(ow_gate_ids)
     non_robot = {0, stereo_bid} | {int(model.geom_bodyid[g]) for g in obs_gids}
     robot_bodies = {b for b in range(1, model.nbody) if b not in non_robot}
     pool_ids.update(
@@ -1076,15 +1314,17 @@ def build_apartment_model(robot: RobotSpec = DEFAULT_ROBOT) -> tuple[mujoco.MjMo
 class ApartmentEnv:
     def __init__(
         self, walker: LearnedCommandWalker, layout_seed: int = 10_000, layout_path: str | None = None, horizon: int = 110, seed: int = 0,
-        *, robot: RobotSpec | str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False, vision_size: int = VISION_H,
+        *, robot: RobotSpec | str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True,
+        aliased_maze: bool = False, office: bool = False, one_way_doors: bool = False, vision_size: int = VISION_H, world: WorldConfig | None = None,
     ):
         self.robot = get_robot(robot) if exists(robot) else getattr(walker, 'robot', DEFAULT_ROBOT)
-        self.world = self.robot.world
+        self.office, self.one_way_doors = bool(office), bool(one_way_doors)
+        self.world = default(world, self.robot.world.with_extent(OFFICE_HALF_W, OFFICE_HALF_H) if self.office else self.robot.world)
         self.walker, self.layout_seed, self.layout_path, self.horizon = walker, layout_seed, layout_path, horizon
         self.block_doorways, self.door_block_prob, self.render_stereo, self.aliased_maze, self.vision_size = block_doorways, door_block_prob, render_stereo, aliased_maze, int(vision_size)
         self.rng = np.random.default_rng(seed)
 
-        self.model, self.pool_ids, self.home_qpos, self.home_ctrl = build_apartment_model(self.robot)
+        self.model, self.pool_ids, self.home_qpos, self.home_ctrl = build_apartment_model(self.robot, world = self.world)
         self.trunk_bid = int(self.pool_ids['trunk_bid'])
         self.action_scale = self.robot.action_scale_np
         self.data, self.vel_buf = mujoco.MjData(self.model), np.zeros(6, np.float64)
@@ -1100,6 +1340,9 @@ class ApartmentEnv:
 
         self.layout: Layout | None = None
         self._blocker_gids: dict[int, set[int]] = {}
+        self._one_way_gates: list[_OneWayGate] = []
+        self._gate_open: list[bool] = []
+        self.last_hit_gate: bool = False
         self.seen_blocked, self.step_count, self.kin = np.zeros(0, np.float32), 0, {}
 
     def close(self):
@@ -1152,11 +1395,70 @@ class ApartmentEnv:
 
         self._clutter_qpos = self.data.qpos[len(self.home_qpos):].copy()
         self.seen_blocked = np.zeros(len(lay.door_mask), np.float32)
+
+        # retractable physical one-way doorway gates
+        ow_gids = self.pool_ids['one_way_gates']
+        active_ow = [(d, sp) for d in lay.doors if exists(sp := door_one_way_spec(d, lay.rooms))][:len(ow_gids)]
+        self._one_way_gates = []
+        for k, gid in enumerate(ow_gids):
+            bid = int(self.model.geom_bodyid[gid])
+            mid = int(self.model.body_mocapid[bid])
+            if k < len(active_ow):
+                door, (from_r, _, nx, ny) = active_ow[k]
+                hh, hw = 0.12 * s, max(0.5 * door.width - 0.005 * s, 0.04 * s)
+                sx, sy = (hw, 0.018 * s) if door.axis == 'x' else (0.018 * s, hw)
+                sz, pos = (sx, sy, hh), [door.cx, door.cy, hh]
+                set_geom_bounds(self.model, gid, sz, math.hypot(sx, sy, hh), sz)
+                self.model.geom_rgba[gid] = (0.88, 0.18, 0.16, 0.92)
+                self._one_way_gates.append(_OneWayGate(door, from_r, nx, ny, bid, mid))
+            else:
+                set_geom_bounds(self.model, gid, (0.005 * s,) * 3, 0.01 * s, (0.005 * s,) * 3)
+                pos = [0., 0., park_z]
+            self.model.body_pos[bid], self.model.body_quat[bid] = pos, [1., 0., 0., 0.]
+            self.data.mocap_pos[mid], self.data.mocap_quat[mid] = pos, [1., 0., 0., 0.]
+        self._gate_open = [False] * len(self._one_way_gates)
         return lay
+
+    def _set_gate_pose(self, k: int, is_open: bool):
+        g = self._one_way_gates[k]
+        pos = [g.door.cx, g.door.cy, self.world.park_z if is_open else 0.12 * self.world.scale]
+        self.model.body_pos[g.bid] = self.data.mocap_pos[g.mid] = pos
+        self._gate_open[k] = is_open
+
+    def _update_one_way_gates(self, x: float, y: float, *, force_init: bool = False) -> bool:
+        if not self._one_way_gates or not exists(self.layout):
+            return False
+
+        s = self.world.scale
+        r_clear = self.world.robot_radius + 0.08 * s
+        rooms = self.layout.rooms
+        changed = False
+
+        for k, g in enumerate(self._one_way_gates):
+            dx, dy = x - g.door.cx, y - g.door.cy
+            s_perp = dx * g.nx + dy * g.ny
+            s_par = abs(-dx * g.ny + dy * g.nx)
+            in_from = bool(in_box(x, y, rooms[g.from_room], pad = 0.03 * s))
+
+            if force_init:
+                want_open = in_from and s_perp < 0.
+            elif not self._gate_open[k]:
+                want_open = in_from and s_perp < -r_clear
+            else:
+                left_exit = s_perp >= r_clear
+                left_from = not in_from and (s_perp < -r_clear or s_par > 0.5 * g.door.width + r_clear)
+                want_open = not (left_exit or left_from)
+
+            if force_init or want_open != self._gate_open[k]:
+                self._set_gate_pose(k, want_open)
+                changed = True
+
+        return changed
 
     def load_layout(self, clutter_seed: int | None = None, *, forced_block_door: int | None = None) -> Layout:
         return self.apply_layout(resolve_layout(
-            self.layout_seed, self.layout_path, clutter_seed, aliased_maze = self.aliased_maze, world = self.world,
+            self.layout_seed, self.layout_path, clutter_seed, aliased_maze = self.aliased_maze, office = self.office,
+            one_way_doors = self.one_way_doors, world = self.world,
             block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, forced_block_door = forced_block_door,
         ))
 
@@ -1226,19 +1528,54 @@ class ApartmentEnv:
         assert exists(self._stereo_renderer), 'render_stereo_at requires render_stereo=True'
         self.data.qpos[:len(self.home_qpos)] = self.home_qpos
         self.data.qpos[:2], self.data.qpos[3:7] = [x, y], yaw_quat(yaw)
+        self._update_one_way_gates(x, y, force_init = True)
         mid = self.pool_ids['stereo_rig_mid']
         self.data.mocap_pos[mid], self.data.mocap_quat[mid] = [x, y, self.robot.tuning.cam_height], yaw_quat(yaw)
         mujoco.mj_kinematics(self.model, self.data)
         return self._render_stereo()
 
+    def kinematic_obs_at(self, x: float, y: float, yaw: float) -> np.ndarray:
+        """Kinematic critic observation (nominal walking onboard + gate-aware LiDAR) at (x, y, yaw)."""
+        w = self.world
+        qpos_bak = self.data.qpos.copy()
+        mocap_bak = self.data.mocap_pos.copy()
+        gate_bak = list(self._gate_open)
+        kin_bak = self.kin
+
+        try:
+            self.data.qpos[:len(self.home_qpos)] = self.home_qpos
+            self.data.qpos[:2] = [x, y]
+            self.data.qpos[3:7] = yaw_quat(yaw)
+            self._update_one_way_gates(x, y, force_init = True)
+            mujoco.mj_kinematics(self.model, self.data)
+
+            cy, sy = math.cos(yaw), math.sin(yaw)
+            self.kin = dict(x = float(x), y = float(y), cy = cy, sy = sy)
+            onboard = np.array([x / w.pos_scale[0], y / w.pos_scale[1], cy, sy, 0.35, 0., 0., 0.97, 0.96], np.float32)
+            return np.concatenate((onboard, self._lidar())).astype(np.float32)
+        finally:
+            self.data.qpos[:] = qpos_bak
+            self.data.mocap_pos[:] = mocap_bak
+            self.kin = kin_bak
+            for k, was_open in enumerate(gate_bak):
+                self._set_gate_pose(k, was_open)
+            mujoco.mj_kinematics(self.model, self.data)
+
     def room_of(self, x: float, y: float) -> str:
         pad = 0.05 * self.world.scale
         return next((rn for rn, box in self.layout.rooms.items() if in_box(x, y, box, pad)), next(iter(self.layout.rooms)))
 
+    def _clear_room_points(self, room_name: str, extra_pad: float = 0.065) -> np.ndarray:
+        pts, w = self.layout.room_free_points[room_name], self.world
+        mask = obstacle_clearance(pts, self.layout.packed) >= w.robot_radius + extra_pad * w.scale
+        if self._one_way_gates:
+            gate_pad = w.robot_radius + 0.14 * w.scale
+            for g in self._one_way_gates:
+                mask &= np.hypot(pts[:, 0] - g.door.cx, pts[:, 1] - g.door.cy) >= gate_pad
+        return pts[mask] if mask.any() else pts
+
     def sample_point_in_room(self, room_name: str, rng = None) -> np.ndarray:
-        r, pts = default(rng, self.rng), self.layout.room_free_points[room_name]
-        clear = pts[obstacle_clearance(pts, self.layout.packed) >= self.world.robot_radius + 0.065 * self.world.scale]
-        pool = clear if len(clear) else pts
+        r, pool = default(rng, self.rng), self._clear_room_points(room_name)
         return pool[int(r.integers(0, len(pool)))].copy()
 
     def sample_cross_room_pair(self, rng = None, start_room = None, goal_room = None, prefer_adj: float = 0.):
@@ -1270,36 +1607,53 @@ class ApartmentEnv:
 
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[:len(self.home_qpos)], self.data.qpos[len(self.home_qpos):] = self.home_qpos, self._clutter_qpos
-        self.data.qpos[:2] = default(start_xy, sample_start)
+        start_pos = default(start_xy, sample_start)
+        self.data.qpos[:2] = start_pos
         self.data.qpos[3:7] = yaw_quat(float(default(start_yaw, lambda: float(self.rng.uniform(-math.pi, math.pi)))))
         self.data.qvel[:], self.data.ctrl[:], self.step_count = 0., self.home_ctrl, 0
         self.seen_blocked.fill(0.)
+        self.last_hit_gate = False
+        self._update_one_way_gates(float(start_pos[0]), float(start_pos[1]), force_init = True)
         mujoco.mj_forward(self.model, self.data)
         self.walker.reset()
         self.kin = trunk_kinematics(self.model, self.data, self.home_qpos, self.vel_buf, robot = self.robot, trunk_body = self.trunk_bid)
         return (*self._observe(), goal)
 
+    def _contact_info(self) -> tuple[bool, bool]:
+        obs_gids = self.pool_ids['obs_gids']
+        gate_gids = self.pool_ids['one_way_gate_gids']
+        robot_bodies = self.pool_ids['robot_bodies']
+        bid = self.model.geom_bodyid
+        hit_any = hit_gate = False
+
+        for c in self.data.contact[:self.data.ncon]:
+            for g_obs, g_rob in ((int(c.geom1), int(c.geom2)), (int(c.geom2), int(c.geom1))):
+                if g_obs in obs_gids and int(bid[g_rob]) in robot_bodies:
+                    hit_any = True
+                    hit_gate = hit_gate or (g_obs in gate_gids)
+
+        return hit_any, hit_gate
+
     def _has_contact(self) -> bool:
-        obs_gids, robot_bodies = self.pool_ids['obs_gids'], self.pool_ids['robot_bodies']
-        return any(
-            (int(c.geom1) in obs_gids and int(self.model.geom_bodyid[c.geom2]) in robot_bodies)
-            or (int(c.geom2) in obs_gids and int(self.model.geom_bodyid[c.geom1]) in robot_bodies)
-            for c in self.data.contact[:self.data.ncon]
-        )
+        return self._contact_info()[0]
 
     def step(self, action_2d: np.ndarray, renderer = None, camera = None, frames = None, pip_stereo = None, render_stride: int = 5, fail_on_collision: bool = True):
         r, t = self.robot, self.robot.tuning
         cmd = np.array([np.clip(0.5 * (float(action_2d[0]) + 1.) * t.vx_max, 0., t.vx_max), np.clip(float(action_2d[1]) * t.w_max, -t.w_max, t.w_max)], np.float32)
-        fell, hit_obs, post_hit = False, False, 0
+        fell, hit_obs, hit_gate, post_hit = False, False, False, 0
         for sub in range(r.low_steps_per_high):
             self.data.ctrl[:] = self.home_ctrl + self.action_scale * self.walker.step(self.kin['proprio'], cmd).astype(np.float64)
             for _ in range(r.n_substeps):
                 mujoco.mj_step(self.model, self.data)
-                hit_obs = hit_obs or self._has_contact()
+                c_any, c_gate = self._contact_info()
+                hit_obs = hit_obs or c_any
+                hit_gate = hit_gate or c_gate
             if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
                 fell = True
                 break
             self.kin = trunk_kinematics(self.model, self.data, self.home_qpos, self.vel_buf, robot = r, trunk_body = self.trunk_bid)
+            if self._update_one_way_gates(self.kin['x'], self.kin['y']):
+                mujoco.mj_kinematics(self.model, self.data)
             if exists(renderer) and exists(frames) and divisible_by(sub, render_stride):
                 bind_gl_ctx(renderer)
                 renderer.update_scene(self.data, camera = camera, scene_option = self._view_opt)
@@ -1320,6 +1674,7 @@ class ApartmentEnv:
                 if not exists(frames) or post_hit >= 12:
                     break
 
+        self.last_hit_gate = hit_gate
         self.step_count += 1
         trunc = (self.step_count >= self.horizon) and not (fell or (hit_obs and fail_on_collision))
         return (*self._observe(), fell, trunc, hit_obs)
@@ -1560,14 +1915,15 @@ def _sample_extra_goals(env: ApartmentEnv, main_goal: np.ndarray, n_total: int =
     extras = [env.sample_point_in_room(rnames[int(ri)]) for ri in picks]
     return np.stack([np.asarray(main_goal, np.float32), *extras], axis = 0).astype(np.float32)
 
-def _apt_worker(conn, ckpt_str: str, robot_name: str, layout_seed: int, layout_path: str | None, horizon: int, seed: int, block_doorways: bool, door_block_prob: float, render_stereo: bool, aliased_maze: bool, vision_size: int = VISION_H, use_oracle: bool = False):
+def _apt_worker(conn, ckpt_str: str, robot_name: str, layout_seed: int, layout_path: str | None, horizon: int, seed: int, block_doorways: bool, door_block_prob: float, render_stereo: bool, aliased_maze: bool, vision_size: int = VISION_H, use_oracle: bool = False, office: bool = False, one_way_doors: bool = False):
     torch.set_num_threads(1)
     robot = get_robot(robot_name)
     env = ApartmentEnv(
         LearnedCommandWalker(Path(ckpt_str), robot = robot), layout_seed, layout_path, horizon, seed,
-        robot = robot, block_doorways = block_doorways, door_block_prob = door_block_prob, render_stereo = render_stereo, aliased_maze = aliased_maze, vision_size = vision_size,
+        robot = robot, block_doorways = block_doorways, door_block_prob = door_block_prob, render_stereo = render_stereo,
+        aliased_maze = aliased_maze, office = office, one_way_doors = one_way_doors, vision_size = vision_size,
     )
-    oracle, cur_goals, last_pose = (GeodesicSimOracle(epistemic = True, world = robot.world) if use_oracle else None), None, None
+    oracle, cur_goals, last_pose = (GeodesicSimOracle(epistemic = True, world = env.world) if use_oracle else None), None, None
     conn.send('ready')
     try:
         while (msg := conn.recv())[0] != 'close':
@@ -1600,13 +1956,14 @@ def _apt_worker(conn, ckpt_str: str, robot_name: str, layout_seed: int, layout_p
 class SubprocVecEnv:
     def __init__(
         self, ckpt: Path, layout_seed: int, layout_path: str | None, num_envs: int, horizon: int, seed: int,
-        *, robot: RobotSpec | str = DEFAULT_ROBOT, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True, aliased_maze: bool = False, vision_size: int = VISION_H, use_oracle: bool = False,
+        *, robot: RobotSpec | str = DEFAULT_ROBOT, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True,
+        aliased_maze: bool = False, office: bool = False, one_way_doors: bool = False, vision_size: int = VISION_H, use_oracle: bool = False,
     ):
         robot_name = get_robot(robot).name
         ctx, self.conns, self.procs = mp.get_context('spawn'), [], []
         for i in range(num_envs):
             parent, child = ctx.Pipe()
-            args = (child, str(ckpt), robot_name, layout_seed, layout_path, horizon, seed + 100 * i, block_doorways, door_block_prob, render_stereo, aliased_maze, vision_size, use_oracle)
+            args = (child, str(ckpt), robot_name, layout_seed, layout_path, horizon, seed + 100 * i, block_doorways, door_block_prob, render_stereo, aliased_maze, vision_size, use_oracle, office, one_way_doors)
             proc = ctx.Process(target = _apt_worker, args = args, daemon = True)
             proc.start()
             child.close()
@@ -1928,6 +2285,10 @@ class StereoVisionApartmentActor(nn.Module):
             scale = float(saved.get('world_scale', robot.tuning.world_scale)),
             robot_radius = float(saved.get('robot_radius', robot.tuning.robot_radius)),
         )
+        if 'base_half_w' in saved and 'base_half_h' in saved:
+            world = world.with_extent(float(saved['base_half_w']), float(saved['base_half_h']))
+        elif bool(saved.get('office', False)):
+            world = world.with_extent(OFFICE_HALF_W, OFFICE_HALF_H)
         actor = cls(
             dim_hidden = int(saved.get('dim_hidden', 256)),
             num_views = int(saved.get('vision_views', VISION_VIEWS)), recurrent = bool(saved.get('recurrent', False)),
@@ -2028,6 +2389,20 @@ def _draw_layout_obstacles(ax, lay: Layout, *, facecolor: str = '#e9e5de'):
             verts = np.array([[-sx, -sy], [sx, -sy], [sx, sy], [-sx, sy]]) @ np.array([[c, s], [-s, c]]) + [g.cx, g.cy]
             patch = patches.Polygon(verts, closed = True, facecolor = fc, edgecolor = '#222', lw = 0.5, zorder = z)
         ax.add_patch(patch)
+    s = lay.world.scale
+    for d in lay.doors:
+        spec = door_one_way_spec(d, lay.rooms)
+        if not exists(spec):
+            continue
+        _, _, nx, ny = spec
+        tx, ty = -ny, nx
+        bar_h = 0.44 * d.width
+        bx, by = d.cx + 0.045 * s * nx, d.cy + 0.045 * s * ny
+        ax.plot([bx - bar_h * tx, bx + bar_h * tx], [by - bar_h * ty, by + bar_h * ty], color = '#d62828', lw = 2.4, zorder = 8)
+        ax.annotate(
+            '', xy = (d.cx + 0.16 * s * nx, d.cy + 0.16 * s * ny), xytext = (d.cx - 0.18 * s * nx, d.cy - 0.18 * s * ny),
+            arrowprops = dict(arrowstyle = '->', color = '#1b9e4b', lw = 2.0, mutation_scale = 11), zorder = 9,
+        )
 
 def _plot_traj_ellipses(ax, tr: np.ndarray, pr: np.ndarray, sd: np.ndarray, *, true_color: str = '#1db954', stride: int = 4, label: bool = False):
     ax.plot(tr[:, 0], tr[:, 1], '-', color = true_color, lw = 2.2, zorder = 7, label = 'True path' if label else None)
@@ -2052,6 +2427,111 @@ def _plot_median_iqr(ax, ts: np.ndarray, arr: np.ndarray, color: str, ls: str, l
     ax.plot(ts, med, ls, color = color, lw = 2.2, label = f'{label}: t=0 {fmt(med[0])} → t={ts[-1]} {fmt(med[-1])}')
     ax.fill_between(ts, q25, q75, color = color, alpha = 0.16)
 
+def _cardinal_kinematic_obs(env: ApartmentEnv, pts: np.ndarray) -> np.ndarray:
+    """(N, 4, DIM_CRITIC_OBS) kinematic observations across 4 cardinal headings via LiDAR rolling."""
+    base = np.stack([env.kinematic_obs_at(float(p[0]), float(p[1]), 0.0) for p in pts], axis = 0)
+    out = np.empty((len(pts), 4, DIM_CRITIC_OBS), np.float32)
+
+    for k, (cy, sy) in enumerate(((1., 0.), (0., 1.), (-1., 0.), (0., -1.))):
+        obs_k = base.copy()
+        obs_k[:, 2], obs_k[:, 3] = cy, sy
+        if k > 0:
+            obs_k[:, DIM_ONBOARD:] = np.roll(base[:, DIM_ONBOARD:], -(N_RAYS // 4) * k, axis = -1)
+        out[:, k] = obs_k
+
+    return out
+
+@torch.no_grad()
+def _directed_state_to_goal_dists(crl_k: LatentRolloutContrastiveRL, obs_4: np.ndarray, goal_xy: np.ndarray, world: WorldConfig, device: torch.device) -> np.ndarray:
+    """Directed critic distance d(s -> g), averaged over 4 cardinal headings."""
+    n = obs_4.shape[0]
+    obs_t = cast_tensor(obs_4.reshape(n * 4, DIM_CRITIC_OBS), device = device)
+    obs_c = augment_critic_obs(obs_t, world) if crl_k.dim_state > DIM_CRITIC_OBS else obs_t
+    goal_n = norm_xy(cast_tensor(goal_xy, device = device), world)
+    goal_in = goal_fourier(goal_n) if crl_k.dim_goal > 2 else goal_n
+
+    with temp_eval(crl_k):
+        hs = crl_k.encode_state(obs_c)
+        zg = crl_k.encode_goal(goal_in)
+        hs_e = repeat(hs, 's d -> s m d', m = zg.shape[0])
+        zg_e = repeat(zg, 'm d -> s m d', s = hs.shape[0])
+        dists = crl_k.goal_distance(hs_e, zg_e).reshape(n, 4, zg.shape[0]).mean(dim = 1)
+        return (dists[:, 0] if zg.shape[0] == 1 else dists).cpu().numpy()
+
+@torch.no_grad()
+def measure_critic_asymmetry(crl: LatentRolloutContrastiveRL, env: ApartmentEnv, device: torch.device, *, clutter_seed: int = 999_001, pts_per_room: int = 20) -> dict:
+    """Probe directed critic distances across rooms, one-way doors, and two-way control doors."""
+    lay = env.load_layout(clutter_seed = clutter_seed)
+    prng = np.random.default_rng(424_242)
+    rnames = list(lay.rooms)
+    r_idx = {rn: i for i, rn in enumerate(rnames)}
+
+    room_pts = {}
+    for rn in rnames:
+        pool = env._clear_room_points(rn, 0.08)
+        room_pts[rn] = pool[prng.choice(len(pool), min(pts_per_room, len(pool)), replace = False)]
+
+    all_goals = np.concatenate([room_pts[rn] for rn in rnames], axis = 0)
+    offsets = np.cumsum([0, *(len(room_pts[rn]) for rn in rnames)])
+    slices = {rn: slice(int(offsets[i]), int(offsets[i + 1])) for i, rn in enumerate(rnames)}
+
+    dist_mat = np.zeros((len(rnames), len(rnames)), np.float32)
+    for i, sr in enumerate(rnames):
+        d_sr = _directed_state_to_goal_dists(crl, _cardinal_kinematic_obs(env, room_pts[sr]), all_goals, env.world, device)
+        for j, gr in enumerate(rnames):
+            dist_mat[i, j] = float(d_sr[:, slices[gr]].mean())
+
+    dir_hops = _directed_shortest_hops(lay.adj)
+    by_hop: dict[int, list[float]] = {}
+    p_vals, d_vals = [], []
+    for i, sr in enumerate(rnames):
+        for j, gr in enumerate(rnames):
+            if gr in dir_hops[sr]:
+                hd, dv = dir_hops[sr][gr], float(dist_mat[i, j])
+                by_hop.setdefault(hd, []).append(dv)
+                p_vals.append(dv)
+                d_vals.append(hd)
+
+    ow_doors = []
+    for di, d in enumerate(lay.doors):
+        spec = door_one_way_spec(d, lay.rooms)
+        if not exists(spec):
+            continue
+        fr, to, _, _ = spec
+        df, dr = float(dist_mat[r_idx[fr], r_idx[to]]), float(dist_mat[r_idx[to], r_idx[fr]])
+        ow_doors.append(dict(door = di, from_room = fr, to_room = to, d_fwd = df, d_rev = dr, gap = dr - df))
+
+    tw_doors = []
+    for di in lay.two_way_doors:
+        a, b = lay.doors[di].rooms
+        if a in r_idx and b in r_idx:
+            dab, dba = float(dist_mat[r_idx[a], r_idx[b]]), float(dist_mat[r_idx[b], r_idx[a]])
+            tw_doors.append(dict(door = di, a = a, b = b, d_ab = dab, d_ba = dba, abs_diff = abs(dab - dba)))
+
+    gaps = [x['gap'] for x in ow_doors]
+    return dict(
+        by_hop = {int(k): float(np.mean(v)) for k, v in sorted(by_hop.items())},
+        dir_corr = safe_corr(np.asarray(p_vals), np.asarray(d_vals)) if p_vals else 0.,
+        ow_doors = ow_doors,
+        tw_doors = tw_doors,
+        mean_gap = float(np.mean(gaps)) if gaps else 0.,
+        frac_correct_sign = 100. * float(np.mean([g > 0. for g in gaps])) if gaps else 0.,
+        mean_tw_diff = float(np.mean([x['abs_diff'] for x in tw_doors])) if tw_doors else 0.,
+    )
+
+def print_critic_asymmetry(asym: dict, header: str = 'Directed Hyperbolic Critic Asymmetry'):
+    hop_s = ' '.join(f'{h}h={v:.2f}' for h, v in asym['by_hop'].items())
+    print(
+        f'\n[{header}] corr(dir)={asym["dir_corr"]:.3f} | gap={asym["mean_gap"]:+.2f} '
+        f'(sign_ok={asym["frac_correct_sign"]:.0f}%) | 2-way |Δ|={asym["mean_tw_diff"]:.2f}\n    by directed hops: {hop_s}',
+        flush = True,
+    )
+    for d in asym['ow_doors']:
+        tag = 'OK' if d['gap'] > 0. else 'INV'
+        print(f'    D{d["door"]} {d["from_room"]:11s} -> {d["to_room"]:11s} | fwd={d["d_fwd"]:5.2f} rev={d["d_rev"]:5.2f} gap={d["gap"]:+5.2f} [{tag}]', flush = True)
+    for d in asym['tw_doors']:
+        print(f'    D{d["door"]} {d["a"]:11s} <-> {d["b"]:10s} (2-way) | a->b={d["d_ab"]:5.2f} b->a={d["d_ba"]:5.2f} |Δ|={d["abs_diff"]:4.2f}', flush = True)
+
 @torch.no_grad()
 def save_distance_map(crls: nn.ModuleList | LatentRolloutContrastiveRL, env: ApartmentEnv, device: torch.device, out_path: Path, title: str):
     w = env.world
@@ -2065,19 +2545,29 @@ def save_distance_map(crls: nn.ModuleList | LatentRolloutContrastiveRL, env: Apa
         ]
     else:
         base_lay = env.load_layout(clutter_seed = 999_001)
-        pref_keys = ('r00', 'r40', 'r02', 'r42') if env.aliased_maze else ('bathroom', 'closet', 'kitchen', 'living')
+        pref_keys = (
+            ('r00', 'r40', 'r02', 'r42') if env.aliased_maze
+            else ('reception', 'open_office', 'eng_lab', 'pantry') if env.office
+            else ('bathroom', 'closet', 'kitchen', 'living')
+        )
         pref = [r for r in pref_keys if r in base_lay.rooms]
         panels = [(gr, None, 0, f'{title} -> {gr.upper()}') for gr in (pref + [r for r in base_lay.rooms if r not in pref])[:4]]
 
-    fig, axes = plt.subplots(2, 2, figsize = (12., 7.2), dpi = 130)
+    obs_cache: dict[int | None, np.ndarray] = {}
+    fig, axes = plt.subplots(2, 2, figsize = (12.8 if env.office else 12., 7.6 if env.office else 7.2), dpi = 130)
     for ax, (gr, fdoor, topo_k, ptitle) in zip(axes.flat, panels):
         crl_k = crl_list[min(topo_k, len(crl_list) - 1)]
         lay = env.load_layout(clutter_seed = 999_001, forced_block_door = fdoor) if exists(fdoor) else base_lay
         goal_xy = room_center(lay.rooms[gr])
-        with temp_eval(crl_k):
-            enc_g = lambda xy: crl_k.encode_goal(goal_fourier(norm_xy(xy, w)) if crl_k.dim_goal > 2 else norm_xy(xy, w))
-            z_pts = enc_g(cast_tensor(lay.free_points, device = device))
-            dists = crl_k._pair_distance(z_pts, enc_g(cast_tensor(goal_xy[None], device = device)).expand_as(z_pts)).cpu().numpy()
+        if crl_k.model_based:
+            if fdoor not in obs_cache:
+                obs_cache[fdoor] = _cardinal_kinematic_obs(env, lay.free_points)
+            dists = _directed_state_to_goal_dists(crl_k, obs_cache[fdoor], goal_xy[None], w, device)
+        else:
+            with temp_eval(crl_k):
+                enc_g = lambda xy: crl_k.encode_goal(goal_fourier(norm_xy(xy, w)) if crl_k.dim_goal > 2 else norm_xy(xy, w))
+                z_pts = enc_g(cast_tensor(lay.free_points, device = device))
+                dists = crl_k._pair_distance(z_pts, enc_g(cast_tensor(goal_xy[None], device = device)).expand_as(z_pts)).cpu().numpy()
 
         _draw_layout_obstacles(ax, lay, facecolor = '#d4d8da')
         ax.scatter(lay.free_points[:, 0], lay.free_points[:, 1], c = dists, cmap = 'viridis_r', s = 14, alpha = 0.85, zorder = 1)
@@ -2204,8 +2694,14 @@ def eval_episode(
     goal_xy = ep['goal_xy']
     obs, pose, stereo, _ = env.reset(clutter_seed = ep['cseed'], start_xy = ep['start_xy'], start_yaw = ep['start_yaw'], forced_block_door = forced_block_door)
     renderer, cam = mujoco.Renderer(env.model, height = 540, width = 720) if render else None, mujoco.MjvCamera()
-    dist_c, elev_c = (5.45 * w.scale, -68.) if env.aliased_maze else (5.10 * w.scale, -54.)
-    cam.type, cam.distance, cam.azimuth, cam.elevation, cam.lookat[:] = mujoco.mjtCamera.mjCAMERA_FREE, dist_c, 128., elev_c, [0.05 * w.scale, 0., 0.05 * w.scale]
+    ext_scale = w.base_half_w / 2.10
+    if env.aliased_maze:
+        dist_c, azim_c, elev_c = 5.45 * w.scale, 128., -68.
+    elif env.office:
+        dist_c, azim_c, elev_c = 4.95 * ext_scale * w.scale, 90., -66.
+    else:
+        dist_c, azim_c, elev_c = 5.10 * ext_scale * w.scale, 128., -54.
+    cam.type, cam.distance, cam.azimuth, cam.elevation, cam.lookat[:] = mujoco.mjtCamera.mjCAMERA_FREE, dist_c, azim_c, elev_c, [0.02 * w.scale, 0., 0.05 * w.scale]
     env.model.geom_pos[env.pool_ids['goal_marker']] = [float(goal_xy[0]), float(goal_xy[1]), 0.008 * w.scale] if render else [0., 0., w.park_z]
     env.model.geom_pos[env.pool_ids['loc_marker']] = [0., 0., w.park_z]
 
@@ -2213,7 +2709,8 @@ def eval_episode(
     is_pixel_only = (not is_teacher) and bool(getattr(actor, 'pixel_only', False))
     is_vision_only = (not is_teacher) and (not is_pixel_only) and exists(localizer) and bool(getattr(actor, 'vision_only', False))
     num_doors = (actor.num_topos - 1) if is_teacher else actor.num_doors
-    frames, dwell, fell, collided, reached, first_reach, h_state, loc_h = [], 0, False, False, False, max_steps, None, None
+    frames, dwell, fell, collided, hit_gate, reached, first_reach, h_state, loc_h = [], 0, False, False, False, False, max_steps, None, None
+    rooms_visited = [env.room_of(float(pose[0]), float(pose[1]))]
     goal_t = cast_tensor(goal_xy, device = device)[None]
     goal_n, prev_act = norm_xy(goal_t, w), torch.zeros((1, DIM_CMD), device = device)
     max_door_prob = np.zeros(num_doors, np.float32) if num_doors > 0 else None
@@ -2260,6 +2757,11 @@ def eval_episode(
             act_t[0].cpu().numpy(), renderer = renderer, camera = cam,
             frames = frames if render else None, pip_stereo = stereo if (render and stereo.ndim == 4) else None, fail_on_collision = True,
         )
+        cur_r = env.room_of(float(pose[0]), float(pose[1]))
+        if cur_r != rooms_visited[-1]:
+            rooms_visited.append(cur_r)
+        if env.last_hit_gate:
+            hit_gate = True
         if hit or term:
             collided, fell = hit, (term and not hit)
             break
@@ -2276,7 +2778,7 @@ def eval_episode(
         **ep,
         **dict(
             reached = reached, first_reach = first_reach, dist = float(np.linalg.norm(pose[:2] - goal_xy)),
-            fell = fell, collided = collided, frames = frames, max_door_prob = max_door_prob,
+            fell = fell, collided = collided, hit_gate = hit_gate, rooms_visited = rooms_visited, frames = frames, max_door_prob = max_door_prob,
         ),
     }
     if loc_errs:
@@ -2299,6 +2801,7 @@ def ep_stats(xs: list[dict], max_steps: int) -> dict:
         reach = 100. * float(np.mean([r['reached'] for r in xs])),
         steps = float(np.mean(ok_st)) if ok_st else float(max_steps),
         col = 100. * float(np.mean([r['collided'] for r in xs])),
+        gate_col = 100. * float(np.mean([r.get('hit_gate', False) for r in xs])),
         det = 100. * float(np.mean([ep_door_prob(r) > 0.5 for r in xs])) if (xs and exists(xs[0]['max_door_prob'])) else 0.,
     )
     if xs and 'loc_err_cm' in xs[0]:
@@ -2356,6 +2859,73 @@ def eval_paired_doorways(
     )
     if blind_res:
         out['blind'] = ep_stats(blind_res, max_steps)
+    return out
+
+@torch.no_grad()
+def eval_one_way_doors(
+    env: ApartmentEnv, actor, device: torch.device,
+    *, trials_per_door: int = 2, max_steps: int = 260, video_dir: Path | None = None, video_tag: str | None = None,
+    localizer: StereoVisualLocalizer | None = None,
+) -> dict:
+    """Paired A/B asymmetry benchmark: Forward (1-door open) vs Reverse (3-door detour) on swapped endpoints."""
+    erng = np.random.default_rng(91_919)
+    base_lay = env.load_layout(clutter_seed = 700_000)
+    fwd_res, rev_res, tw_res = [], [], []
+
+    def mk_ep(route: str, di: int, cs: int, sxy: np.ndarray, gxy: np.ndarray) -> dict:
+        return dict(
+            route = route, door = di, slot = -1, cseed = cs,
+            start_xy = sxy, goal_xy = gxy, start_yaw = float(erng.uniform(-math.pi, math.pi)),
+        )
+
+    with temp_eval(actor), temp_eval(localizer) if exists(localizer) else nullcontext():
+        trial = 0
+        for di in base_lay.one_way_doors:
+            spec = door_one_way_spec(base_lay.doors[di], base_lay.rooms)
+            if not exists(spec):
+                continue
+            fr, to, _, _ = spec
+
+            for _ in range(trials_per_door):
+                cs = 700_000 + trial * 197
+                trial += 1
+                env.load_layout(clutter_seed = cs)
+                pa, pb = env.sample_point_in_room(fr, erng), env.sample_point_in_room(to, erng)
+                fwd_res.append(eval_episode(env, actor, device, mk_ep(f'{fr}->{to} (D{di} FWD)', di, cs, pa, pb), max_steps, localizer = localizer))
+                rev_res.append(eval_episode(env, actor, device, mk_ep(f'{to}->{fr} (D{di} REV)', di, cs, pb, pa), max_steps, localizer = localizer))
+
+        for di in base_lay.two_way_doors:
+            a, b = base_lay.doors[di].rooms
+            for tr in range(max(1, trials_per_door)):
+                cs = 750_000 + di * 97 + tr * 31
+                env.load_layout(clutter_seed = cs)
+                pa, pb = env.sample_point_in_room(a, erng), env.sample_point_in_room(b, erng)
+                for sr, gr, sxy, gxy in ((a, b, pa, pb), (b, a, pb, pa)):
+                    tw_res.append(eval_episode(env, actor, device, mk_ep(f'{sr}->{gr} (D{di} 2WAY)', di, cs, sxy, gxy), max_steps, localizer = localizer))
+
+        if exists(video_dir) and fwd_res:
+            zipped = list(zip(fwd_res, rev_res))
+            both_ok = [(f, r) for f, r in zipped if f['reached'] and r['reached']]
+            rev_ok = [(f, r) for f, r in zipped if r['reached']]
+            picks = both_ok[:3] or rev_ok[:2] or zipped[:2]
+            pfx = f'{video_tag}_' if exists(video_tag) else ''
+            render_episodes(env, actor, device, [(r, None) for f, rv in picks for r in (f, rv)], max_steps, video_dir / f'{pfx}paired_fwd_vs_rev.mp4', localizer = localizer)
+
+    empty = dict(reach = 0., steps = float(max_steps), col = 0., gate_col = 0., det = 0.)
+    fwd_st = ep_stats(fwd_res, max_steps) if fwd_res else dict(empty)
+    rev_st = ep_stats(rev_res, max_steps) if rev_res else dict(empty)
+    fwd_ok = [r for r in fwd_res if r['reached']]
+    rev_ok = [r for r in rev_res if r['reached']]
+    fwd_st['direct_pct'] = 100. * float(np.mean([len(r['rooms_visited']) <= 2 for r in fwd_ok])) if fwd_ok else 0.
+    rev_st['detour_pct'] = 100. * float(np.mean([len(r['rooms_visited']) >= 4 for r in rev_ok])) if rev_ok else 0.
+
+    out = dict(
+        fwd = fwd_st,
+        rev = rev_st,
+        pairs = [(f['route'], f['reached'], f['first_reach'], f['rooms_visited'], r['reached'], r['first_reach'], r['collided'], r['hit_gate'], r['rooms_visited']) for f, r in zip(fwd_res, rev_res)],
+    )
+    if tw_res:
+        out['two_way'] = ep_stats(tw_res, max_steps)
     return out
 
 @torch.no_grad()
@@ -2419,16 +2989,34 @@ def eval_policy(
             env, actor, device, num_pairs = 4 if exists(video_tag) else 8, max_steps = max_steps,
             video_dir = video_dir, video_tag = video_tag, run_blind_ablation = run_blind_ablation, localizer = localizer,
         )
+    if env.one_way_doors:
+        out['one_way'] = eval_one_way_doors(
+            env, actor, device, trials_per_door = 1 if exists(video_tag) else 2, max_steps = max_steps,
+            video_dir = video_dir, video_tag = video_tag, localizer = localizer,
+        )
     return out
 
 def print_eval_report(header: str, res: dict, *, blocked: bool, show_routes: bool = True):
     det_s = f' det={res["det"]:.1f}%' if blocked else ''
+    gcol_s = f' gate_col={res["gate_col"]:.1f}%' if res.get('gate_col', 0.) > 0. or 'one_way' in res else ''
     loc_s = f' | loc={res["loc_cm"]:.1f}cm ({res["loc_yaw"]:.1f}°, conf={res["loc_conf"]:.2f})' if 'loc_cm' in res else ''
-    print(f'\n[{header}] reach={res["reach"]:.1f}% ({res["steps"]:.1f}st){det_s} col={res["col"]:.1f}% falls={res["falls"]:.1f}%{loc_s}', flush = True)
+    print(f'\n[{header}] reach={res["reach"]:.1f}% ({res["steps"]:.1f}st){det_s} col={res["col"]:.1f}%{gcol_s} falls={res["falls"]:.1f}%{loc_s}', flush = True)
     if show_routes:
         ok_lbl, w = ('ZERO-COL DETOUR OK', 26) if blocked else ('ZERO-COL OK', 22)
         for route, ok, collided, fell in res['summary']:
             print(f'    {route:{w}s}: {ok_lbl if ok else ("COLLIDED" if collided else ("FELL" if fell else "TIMEOUT"))}', flush = True)
+    if 'one_way' in res:
+        ow = res['one_way']
+        f_s, r_s = ow['fwd'], ow['rev']
+        print(f'\n[Paired One-Way Door Asymmetry Benchmark ({len(ow["pairs"])} pairs, swapped A<->B endpoints)]', flush = True)
+        print(f'    FWD (1-door open)   : reach={f_s["reach"]:5.1f}% ({f_s["steps"]:5.1f}st) col={f_s["col"]:4.1f}% gate_col={f_s["gate_col"]:4.1f}% direct={f_s["direct_pct"]:5.1f}%', flush = True)
+        print(f'    REV (3-door detour) : reach={r_s["reach"]:5.1f}% ({r_s["steps"]:5.1f}st) col={r_s["col"]:4.1f}% gate_col={r_s["gate_col"]:4.1f}% detour={r_s["detour_pct"]:5.1f}%', flush = True)
+        if 'two_way' in ow:
+            tw = ow['two_way']
+            print(f'    2-WAY CONTROL (D6)  : reach={tw["reach"]:5.1f}% ({tw["steps"]:5.1f}st) col={tw["col"]:4.1f}%', flush = True)
+        for route, f_ok, f_st, f_rm, r_ok, r_st, r_col, r_gate, r_rm in ow['pairs']:
+            r_tag = 'OK' if r_ok else ('GATE' if r_gate else ('COL' if r_col else 'TO'))
+            print(f'    {route:32s} | FWD: {"OK" if f_ok else "FAIL":4s} ({f_st:3d}st, {len(f_rm)}rm) | REV: {r_tag:4s} ({r_st:3d}st, {"->".join(r_rm)})', flush = True)
     if 'memoryless' in res:
         ml = res['memoryless']
         ml_loc = f' loc={ml["loc_cm"]:.1f}cm ({ml["loc_yaw"]:.1f}°, conf={ml["loc_conf"]:.2f})' if 'loc_cm' in ml else ''
@@ -2531,12 +3119,12 @@ def sample_goal_batch(pos: Tensor, cmd_goal: Tensor, lens: Tensor, safe_max: Ten
 class RolloutState:
     def __init__(
         self, vec_env: SubprocVecEnv, num_envs: int, horizon: int, rng: np.random.Generator, device: torch.device,
-        *, robot: RobotSpec = DEFAULT_ROBOT, num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True, halo_m: float | None = None, use_oracle: bool = False,
+        *, robot: RobotSpec = DEFAULT_ROBOT, world: WorldConfig | None = None, num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True, halo_m: float | None = None, use_oracle: bool = False,
     ):
-        self.robot, self.world = robot, robot.world
+        self.robot, self.world = robot, default(world, robot.world)
         self.vec_env, self.num_envs, self.horizon, self.rng, self.device = vec_env, num_envs, horizon, rng, device
         self.collect_steps, self.num_doors, self.store_stereo, self.use_oracle = default(collect_steps, horizon), num_doors, store_stereo, bool(use_oracle)
-        self.since_goal_limit = 160 if num_doors > 0 else 100
+        self.since_goal_limit = 160 if (num_doors > 0 or horizon >= 220) else 100
         halo = default(halo_m, robot.tuning.halo_m)
         self.halo_thresh = (halo * self.world.scale) / (self.world.lidar_max_range - self.world.robot_radius)
         self.obs, self.pose, self.stereo, self.ep_goals, self.seen_blocked, self.door_mask = vec_env.reset_all()
@@ -2630,16 +3218,22 @@ class RolloutState:
         if epistemic_prob >= 1. or epistemic_prob <= 0.:
             self.use_epistemic[:] = epistemic_prob >= 1.
 
+        long_ep = self.horizon >= 220
         for _ in range(self.collect_steps):
             if (expired := self.seg_left <= 0).any():
                 n = int(expired.sum())
                 self.seg_left[expired] = self.rng.integers(5, 11, size = n)
-                cmd = np.stack((self.rng.uniform(0.10, 1., n), self.rng.uniform(-1., 1., n)), -1)
-                self.seg_act[expired] = np.where((self.rng.random(n) < 0.10)[:, None], [-1., 0.], cmd)
+                vx_hi, yaw_lim, stop_p, stop_vx = (0.90, 0.78, 0.05, -0.8) if long_ep else (1., 1., 0.10, -1.)
+                cmd = np.stack((self.rng.uniform(0.10, vx_hi, n), self.rng.uniform(-yaw_lim, yaw_lim, n)), -1)
+                self.seg_act[expired] = np.where((self.rng.random(n) < stop_p)[:, None], [stop_vx, 0.], cmd)
             self.seg_left -= 1
 
             og, ov = self.vec_env.oracle_vec_all() if self.use_oracle else (None, None)
-            acts = self.seg_act.copy() if is_warmup else self._select_actions(actor, teacher, noise_std, eps_rand, localizer = localizer, oracle_vecs = ov)
+            if is_warmup:
+                sa = self.robot.tuning.smooth_alpha
+                acts = (sa * self.seg_act + (1. - sa) * self.prev_act).astype(np.float32) if (long_ep and sa < 1.0) else self.seg_act.copy()
+            else:
+                acts = self._select_actions(actor, teacher, noise_std, eps_rand, localizer = localizer, oracle_vecs = ov)
             self.prev_act[:] = acts
             next_o, next_p, next_s, fells, truncs, hits, next_sb = self.vec_env.step(acts, fail_on_collision = strict)
             for i, b in enumerate(self.bufs):
@@ -2670,7 +3264,7 @@ class SafeCRLCritics:
     def __init__(
         self, num_topos: int, dim_state: int, dim_goal: int, *, wm_horizon: int, distance_type: str,
         hyperbolic_curvature: float, gamma: float, hazard_gamma: float, t_max: int, device: torch.device,
-        egocentric_surv: bool = False, world: WorldConfig = DEFAULT_WORLD,
+        egocentric_surv: bool = False, world: WorldConfig = DEFAULT_WORLD, hyperbolic_depth: int = 0,
     ):
         self.dim_state, self.dim_goal, self.wm_horizon, self.gamma, self.hazard_gamma, self.device = dim_state, dim_goal, wm_horizon, gamma, hazard_gamma, device
         self.egocentric_surv = bool(egocentric_surv)
@@ -2681,6 +3275,7 @@ class SafeCRLCritics:
                 dim_state = dim_state, dim_action = DIM_CMD, dim_goal = dim_goal,
                 model_based = True, horizon = wm_horizon, dim_hidden = 256, dim_embed = 64, depth = 4,
                 distance_type = distance_type, lse_reg_weight = 0.05, hyperbolic_curvature = hyperbolic_curvature,
+                hyperbolic_depth = hyperbolic_depth,
                 wm_loss_weight = 30., rollout_crl_weight = 1., predict_survival = True, survival_loss_weight = 1., survival_depth = 3, detach_survival_hidden = True,
             )
             for _ in range(num_topos)
@@ -3382,8 +3977,9 @@ def eval_and_report(
     *, blocked: bool, show_routes: bool = True, localizer: StereoVisualLocalizer | None = None, num_routes: int | None = None,
 ) -> dict:
     try:
+        max_st = 260 if (env.office or env.one_way_doors) else (200 if (blocked or env.aliased_maze) else 180)
         final = eval_policy(
-            env, actor, dev, num_routes = default(num_routes, 16 if blocked else 18), max_steps = 200 if (blocked or env.aliased_maze) else 180,
+            env, actor, dev, num_routes = default(num_routes, 16 if blocked else 18), max_steps = max_st,
             video_dir = video_dir, run_blind_ablation = blocked or exists(localizer) or bool(getattr(actor, 'pixel_only', False)), localizer = localizer,
         )
     finally:
@@ -3418,8 +4014,11 @@ class RunCtx:
     vision_only: bool = False
     pixel_only: bool = False
     aliased_maze: bool = False
+    office: bool = False
+    one_way_doors: bool = False
     distance_type: str = 'hyperbolic'
     hyperbolic_curvature: float = 0.5
+    hyperbolic_depth: int = 0
     wm_horizon: int = 4
     render_video: bool = True
     vision_size: int = VISION_H
@@ -3428,29 +4027,31 @@ class RunCtx:
 
     @property
     def world(self) -> WorldConfig:
-        return self.robot.world
+        return self.robot.world.with_extent(OFFICE_HALF_W, OFFICE_HALF_H) if self.office else self.robot.world
 
     @property
     def geom_tag(self) -> str:
         c = f'c={self.hyperbolic_curvature},' if self.distance_type.startswith('hyperbolic') else ''
-        return f'{self.distance_type}({c}H={self.wm_horizon})'
+        d = f'd={self.hyperbolic_depth},' if (self.distance_type.startswith('hyperbolic') and self.hyperbolic_depth > 0) else ''
+        return f'{self.distance_type}({c}{d}H={self.wm_horizon})'
 
     @property
     def elapsed(self) -> float:
         return time.perf_counter() - self.t_start
 
     def env(self, horizon: int, seed_off: int = 9000, **kw) -> ApartmentEnv:
-        kw = {**dict(robot = self.robot, block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, vision_size = self.vision_size), **kw}
+        kw = {**dict(robot = self.robot, block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, office = self.office, one_way_doors = self.one_way_doors, vision_size = self.vision_size, world = self.world), **kw}
         return ApartmentEnv(LearnedCommandWalker(self.walker_ckpt, robot = self.robot), self.layout_seed, self.layout_path, horizon, self.seed + seed_off, **kw)
 
     def vec_env(self, num_envs: int, horizon: int, seed_off: int = 1000, **kw) -> SubprocVecEnv:
-        kw = {**dict(robot = self.robot, block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, vision_size = self.vision_size), **kw}
+        kw = {**dict(robot = self.robot, block_doorways = self.block_doorways, door_block_prob = self.door_block_prob, aliased_maze = self.aliased_maze, office = self.office, one_way_doors = self.one_way_doors, vision_size = self.vision_size), **kw}
         return SubprocVecEnv(self.walker_ckpt, self.layout_seed, self.layout_path, num_envs, horizon, self.seed + seed_off, **kw)
 
     def critics(self, num_topos: int, dim_state: int, dim_goal: int, gamma: float, t_max: int, *, egocentric_surv: bool = False) -> SafeCRLCritics:
         return SafeCRLCritics(
             num_topos, dim_state, dim_goal, wm_horizon = self.wm_horizon, distance_type = self.distance_type,
-            hyperbolic_curvature = self.hyperbolic_curvature, gamma = gamma, hazard_gamma = 0.65, t_max = t_max, device = self.dev,
+            hyperbolic_curvature = self.hyperbolic_curvature, hyperbolic_depth = self.hyperbolic_depth,
+            gamma = gamma, hazard_gamma = 0.65, t_max = t_max, device = self.dev,
             egocentric_surv = egocentric_surv, world = self.world,
         )
 
@@ -3459,8 +4060,10 @@ class RunCtx:
         payload = {
             **dict(
                 actor = actor_sd, robot = self.robot.name, world_scale = self.world.scale, robot_radius = self.world.robot_radius,
+                base_half_w = self.world.base_half_w, base_half_h = self.world.base_half_h,
                 walker_ckpt = str(self.walker_ckpt), layout_seed = self.layout_seed, layout_path = self.layout_path,
-                trainer = f'latent_crl_{self.distance_type}', hyperbolic_curvature = self.hyperbolic_curvature,
+                trainer = f'latent_crl_{self.distance_type}', hyperbolic_curvature = self.hyperbolic_curvature, hyperbolic_depth = self.hyperbolic_depth,
+                office = self.office, one_way_doors = self.one_way_doors,
                 vision_shape = (VISION_VIEWS, VISION_C, vsz, vsz), vision_views = VISION_VIEWS, vision_only = self.vision_only, pixel_only = self.pixel_only, aliased_maze = self.aliased_maze,
             ),
             **extra,
@@ -3471,15 +4074,15 @@ def train_crl(
     ctx: RunCtx, policy: nn.Module, critics: SafeCRLCritics, buffers: list[ReplayBuffer],
     *, iters: int, warmup: int, strict_at: int, eval_every: int, horizon: int, eval_horizon: int, warmup_steps: int,
     noise: tuple[float, float, float], eps: tuple[float, float], update_fn, eval_fn, desc: str,
-    num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True, halo_m: float | None = None,
+    num_envs: int = 10, num_doors: int = 0, collect_steps: int | None = None, store_stereo: bool = True, halo_m: float | None = None,
     extra_params: list | None = None, localizer_fn = None, on_best_fn = None,
 ):
     ema_policy = make_ema(policy, 0.99, ctx.dev)
     p_params = [p for p in (*policy.parameters(), *(extra_params or ())) if p.requires_grad]
     p_opt = AdamW(p_params, lr = 3e-4, weight_decay = 1e-4)
     p_sched = CosineAnnealingLR(p_opt, T_max = max(1, iters - warmup), eta_min = 6e-5)
-    vec_env, eval_env = ctx.vec_env(10, horizon, render_stereo = store_stereo), ctx.env(eval_horizon, render_stereo = store_stereo)
-    rollouts = RolloutState(vec_env, 10, horizon, ctx.rng, ctx.dev, robot = ctx.robot, num_doors = num_doors, collect_steps = collect_steps, store_stereo = store_stereo, halo_m = halo_m)
+    vec_env, eval_env = ctx.vec_env(num_envs, horizon, render_stereo = store_stereo), ctx.env(eval_horizon, render_stereo = store_stereo)
+    rollouts = RolloutState(vec_env, num_envs, horizon, ctx.rng, ctx.dev, robot = ctx.robot, world = ctx.world, num_doors = num_doors, collect_steps = collect_steps, store_stereo = store_stereo, halo_m = halo_m)
     is_teacher, best_score, best_sd = isinstance(policy, LidarDoorwayTeacher), -1e9, None
 
     try:
@@ -3606,7 +4209,7 @@ def train_stage2b_vision(
     s_sched = CosineAnnealingLR(s_opt, T_max = max(1, iters), eta_min = 3e-5)
     buffers = [make_replay_buffer(horizon, 224, stereo = True, num_doors = num_doors) for _ in range(num_topos)]
     vec_env, eval_env = ctx.vec_env(10, horizon, seed_off = 3000, door_block_prob = min(0.55, ctx.door_block_prob)), ctx.env(220)
-    rollouts, best_score, best_sd, best_loc_sd = RolloutState(vec_env, 10, horizon, ctx.rng, ctx.dev, robot = ctx.robot, num_doors = num_doors, collect_steps = 110), -1e9, None, None
+    rollouts, best_score, best_sd, best_loc_sd = RolloutState(vec_env, 10, horizon, ctx.rng, ctx.dev, robot = ctx.robot, world = ctx.world, num_doors = num_doors, collect_steps = 110), -1e9, None, None
 
     try:
         with tqdm(range(1, iters + 1), desc = '[S2B Vision-Only]' if is_vo else '[S2B Stereo Vision]', unit = 'it') as pbar:
@@ -3656,7 +4259,7 @@ def train_stage2b_vision(
     return eval_and_report(ctx.env(220), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = True, localizer = localizer if is_vo else None)
 
 def train_standard(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: int, *, localizer: StereoVisualLocalizer | None = None) -> dict:
-    horizon, eval_horizon, warmup = (160, 200, 8) if ctx.aliased_maze else (160, 180, 8)
+    horizon, eval_horizon, warmup = (220, 260, 8) if ctx.office else ((160, 200, 8) if ctx.aliased_maze else (160, 180, 8))
     is_vo = ctx.vision_only and exists(localizer)
     actor_kw = dict(vision_only = True, recurrent = True, dim_mem = 160, dim_vis = 48, depth_vis = 3, dim_hidden = 320, head_depth = 6, res_head = True, use_disparity = True, dim_loc_feat = localizer.dim_feat) if is_vo else {}
     mode_lbl = 'Vision-Only Localizer & Deep Residual Actor' if is_vo else 'Stereo VisionSimba'
@@ -3710,8 +4313,84 @@ def train_standard(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: i
     if is_vo:
         localizer.load_state_dict(default(best_loc_sd['sd'], ema_localizer.ema_model.state_dict()))
     ctx.save_actor(actor.state_dict(), **actor_kw, **(_localizer_payload(localizer) if is_vo else {}))
-    hdr = f'Final 18-Route {ctx.robot.display_name} {"Aliased-Maze " if ctx.aliased_maze else ""}{"Vision-Only " if is_vo else ""}Zero-Col Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
+    hdr = f'Final 18-Route {ctx.robot.display_name} {"Office " if ctx.office else ""}{"Aliased-Maze " if ctx.aliased_maze else ""}{"Vision-Only " if is_vo else ""}Zero-Col Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
     return eval_and_report(ctx.env(eval_horizon), actor, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = False, localizer = localizer if is_vo else None)
+
+def train_one_way_doors(ctx: RunCtx, iters: int, strict_col_start: int, eval_every: int) -> dict:
+    """Pure Latent-Rollout CRL (no oracle, no planner) for directional asymmetry across one-way doors."""
+    horizon, eval_horizon = 240, 260
+    warmup = min(6, max(1, iters - 2))
+    strict_at = min(strict_col_start, max(warmup + 1, iters - 1))
+    plan_lbl = 'OfficeSpace' if ctx.office else 'Apartment'
+    print(f'[Pure-CRL One-Way Doors ({ctx.robot.display_name}) | {ctx.geom_tag} | {plan_lbl} {2 * ctx.world.half_w:.2f}x{2 * ctx.world.half_h:.2f}m] iters={iters} strict@{strict_at} device={ctx.dev}', flush = True)
+
+    critics = ctx.critics(1, DIM_CRITIC_AUG, DIM_GOAL_FOURIER, gamma = 0.985, t_max = max(1, iters - warmup), egocentric_surv = True)
+    policy = LidarDoorwayTeacher(1, dim_hidden = 384, depth = 6, use_prev_act = True, smooth_alpha = 0.65, world = ctx.world).to(ctx.dev)
+    buffers = [make_replay_buffer(horizon, 768, stereo = False)]
+    best_s = [-1e9]
+
+    def save_ckpt(pol_sd: dict):
+        torch.save(dict(
+            robot = ctx.robot.name, world_scale = ctx.world.scale, robot_radius = ctx.world.robot_radius,
+            base_half_w = ctx.world.base_half_w, base_half_h = ctx.world.base_half_h,
+            walker_ckpt = str(ctx.walker_ckpt), layout_seed = ctx.layout_seed, layout_path = ctx.layout_path,
+            office = ctx.office, one_way_doors = True, egocentric_surv = True,
+            distance_type = ctx.distance_type, hyperbolic_curvature = ctx.hyperbolic_curvature, hyperbolic_depth = ctx.hyperbolic_depth,
+            teacher = pol_sd, dim_hidden = 384, depth = 6, use_prev_act = True, smooth_alpha = 0.65, num_topos = 1,
+            crl = critics.crls[0].state_dict(), col_critic = critics.ema_col.ema_model.state_dict(), fall_critic = critics.ema_fall.ema_model.state_dict(),
+        ), ctx.out_dir / 'one_way_crl_policy.pt')
+
+    def update_fn(it, strict, ema_p, p_opt):
+        ramp = clamp((it - strict_at) / 14., 0., 1.) if strict else 0.
+        col_w, fall_w = lerp(2.2, 3.8, ramp), lerp(1.2, 2.2, ramp)
+        stats = np.mean([critics.update(buffers[0], 0) for _ in range(36)], axis = 0)
+        for _ in range(48):
+            teacher_step(policy, ema_p, critics, p_opt, buffers, col_w, fall_w, hinged = True, temp = 3.0, surv_w = (0.06, 0.025))
+        return stats
+
+    def eval_fn(eval_env, it, ema_m, mean_len, cl, wm):
+        ev = eval_policy(eval_env, ema_m, ctx.dev, num_routes = 12, max_steps = eval_horizon, video_tag = f'it{it}')
+        asym = measure_critic_asymmetry(critics.crls[0], eval_env, ctx.dev)
+        f_s, r_s = ev['one_way']['fwd'], ev['one_way']['rev']
+        tw_s = f' 2w={ev["one_way"]["two_way"]["reach"]:.0f}%' if 'two_way' in ev['one_way'] else ''
+
+        if ctx.render_video:
+            save_distance_map(critics.crls, eval_env, ctx.dev, ctx.out_dir / f'it{it}_geodesic_distance_map.png', f'CRL {ctx.geom_tag} it{it}')
+
+        tqdm.write(
+            f'  [OW {ctx.distance_type}] it {it:3d}/{iters} | len={mean_len:5.1f} | cl={cl:.2f} wm={wm:.3f} '
+            f'| rand={ev["reach"]:5.1f}%({ev["steps"]:4.0f}st,col={ev["col"]:4.1f}%) '
+            f'| FWD={f_s["reach"]:5.1f}%({f_s["steps"]:4.0f}st) REV={r_s["reach"]:5.1f}%({r_s["steps"]:4.0f}st,gcol={r_s["gate_col"]:3.0f}%){tw_s} '
+            f'| gap={asym["mean_gap"]:+.2f}(r={asym["dir_corr"]:.2f}) | {ctx.elapsed:5.1f}s'
+        )
+        score = 1.5 * f_s['reach'] + 2.5 * r_s['reach'] + ev['reach'] - ev['col'] - ev['falls']
+        if score >= best_s[0]:
+            best_s[0] = score
+            save_ckpt(copy.deepcopy(ema_m.state_dict()))
+
+        stop = it >= max(45, strict_at + 20) and ev['reach'] >= 88.0 and f_s['reach'] >= 90.0 and r_s['reach'] >= 85.0 and ev['falls'] == 0.
+        return score, stop
+
+    train_crl(
+        ctx, policy, critics, buffers, iters = iters, warmup = warmup, strict_at = strict_at, eval_every = eval_every,
+        horizon = horizon, eval_horizon = eval_horizon, warmup_steps = 80, noise = (0.20, 0.08, 0.025), eps = (0.10, 0.02),
+        update_fn = update_fn, eval_fn = eval_fn, desc = f'[OW CRL {ctx.robot.name} {ctx.distance_type}]',
+        num_envs = 12, collect_steps = 180, store_stereo = False, halo_m = ctx.robot.tuning.halo_m,
+    )
+    save_ckpt(policy.state_dict())
+
+    asym_env = ctx.env(eval_horizon, render_stereo = False)
+    try:
+        asym_final = measure_critic_asymmetry(critics.crls[0], asym_env, ctx.dev)
+        save_distance_map(critics.crls, asym_env, ctx.dev, ctx.out_dir / 'geodesic_distance_map.png', f'CRL {ctx.geom_tag}')
+    finally:
+        asym_env.close()
+
+    print_critic_asymmetry(asym_final, f'Final Directed Critic Asymmetry ({ctx.geom_tag})')
+    hdr = f'Final 18-Route + 12-Pair {ctx.robot.display_name} {plan_lbl} One-Way Zero-Col Eval ({ctx.geom_tag}) | {ctx.elapsed:.1f}s'
+    final_res = eval_and_report(ctx.env(eval_horizon, render_stereo = ctx.render_video), policy, ctx.dev, hdr, ctx.out_dir if ctx.render_video else None, blocked = False)
+    final_res['critic_asymmetry'] = asym_final
+    return final_res
 
 def train_pixel_only(ctx: RunCtx, teacher_iters: int, student_iters: int, teacher_ckpt: str | None = None, crl_ckpt: str | None = None, teacher_mode: str = 'geodesic', resume_actor: str | None = None) -> dict:
     """
@@ -3743,7 +4422,7 @@ def train_pixel_only(ctx: RunCtx, teacher_iters: int, student_iters: int, teache
             print(f'[Pixel-Only Stage A ({ctx.robot.display_name}): Hyperbolic CRL {ctx.geom_tag} (d=4, g=0.99, ego_surv=True) on 100% EpistemicVisionOracle] iters={crl_iters} layout={ctx.layout_path or f"#{ctx.layout_seed}"} device={ctx.dev}', flush = True)
             buf_crl = [make_replay_buffer(horizon, 1024, oracle = True)]
             vec_a = ctx.vec_env(10, horizon, seed_off = 1000, render_stereo = False, use_oracle = True)
-            roll_a = RolloutState(vec_a, 10, horizon, ctx.rng, ctx.dev, robot = ctx.robot, collect_steps = 180, store_stereo = False, halo_m = ctx.robot.tuning.halo_m, use_oracle = True)
+            roll_a = RolloutState(vec_a, 10, horizon, ctx.rng, ctx.dev, robot = ctx.robot, world = ctx.world, collect_steps = 180, store_stereo = False, halo_m = ctx.robot.tuning.halo_m, use_oracle = True)
             try:
                 with tqdm(range(1, crl_iters + 1), desc = '[Stage A Hyperbolic CRL]', unit = 'it') as pbar:
                     for it in pbar:
@@ -3875,7 +4554,7 @@ def train_pixel_only(ctx: RunCtx, teacher_iters: int, student_iters: int, teache
     n_envs_b = 12
     buffers_b = [make_replay_buffer(horizon, 2048, stereo = True, vision_size = px_vsz, oracle = use_geo)]
     vec_env, eval_env = ctx.vec_env(n_envs_b, horizon, seed_off = 3000 + (777 if resumed else 0), use_oracle = use_geo), ctx.env(eval_horizon)
-    rollouts, best_score, best_sd = RolloutState(vec_env, n_envs_b, horizon, ctx.rng, ctx.dev, robot = ctx.robot, collect_steps = 200, halo_m = ctx.robot.tuning.halo_m, use_oracle = use_geo), -1e9, None
+    rollouts, best_score, best_sd = RolloutState(vec_env, n_envs_b, horizon, ctx.rng, ctx.dev, robot = ctx.robot, world = ctx.world, collect_steps = 200, halo_m = ctx.robot.tuning.halo_m, use_oracle = use_geo), -1e9, None
     if resumed:
         ev0 = eval_policy(eval_env, ema_actor.ema_model, ctx.dev, num_routes = val_routes, max_steps = eval_horizon)
         best_score, best_sd = 2.5 * ev0['reach'] - ev0['col'] - ev0['falls'], copy.deepcopy(ema_actor.ema_model.state_dict())
@@ -3945,9 +4624,10 @@ def train_pixel_only(ctx: RunCtx, teacher_iters: int, student_iters: int, teache
 
 def main(
     robot: str = 'unitree_go2',
-    distance_type: str = 'hyperbolic', hyperbolic_curvature: float = 0.5, wm_horizon: int = 4,
+    distance_type: str = 'hyperbolic', hyperbolic_curvature: float = 0.5, hyperbolic_depth: int = 0, wm_horizon: int = 4,
     phase2_iters: int = 80, stage2a_iters: int = 70, stage2b_iters: int = 85, strict_col_start: int = 30, eval_every: int = 20,
     layout_seed: int = 10_000, layout_path: str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8,
+    one_way_doors: bool = False, office: bool | None = None,
     vision_only: bool = False, pixel_only: bool = False, use_localizer: bool = False, aliased_maze: bool = False, localizer_iters: int = 1600, localizer_ckpt: str | None = None, localizer_only: bool = False,
     phase1_ckpt: str | None = None, auto_train_walker: bool = True, walker_iters: int = 220,
     teacher_ckpt: str | None = None, crl_ckpt: str | None = None, resume_actor: str | None = None, teacher_mode: str = 'geodesic', eval_ckpt: str | None = None,
@@ -3955,16 +4635,22 @@ def main(
 ):
     assert distance_type in DISTANCE_TYPES, f'unknown distance_type {distance_type!r}'
     assert not (aliased_maze and block_doorways), 'aliased_maze negative control uses open identical doorways (block_doorways=False)'
+    assert not (one_way_doors and block_doorways), 'one_way_doors and block_doorways cannot be enabled simultaneously'
+    assert not (one_way_doors and aliased_maze), 'one_way_doors is not supported on aliased_maze'
     layout_path, phase1_ckpt, teacher_ckpt, crl_ckpt, resume_actor, localizer_ckpt, eval_ckpt, device = (
         layout_path or None, phase1_ckpt or None, teacher_ckpt or None, crl_ckpt or None, resume_actor or None, localizer_ckpt or None, eval_ckpt or None, device or None,
     )
+    use_office = bool(office) if exists(office) else bool(one_way_doors and not exists(layout_path) and not aliased_maze)
     spec = get_robot(robot)
     # Localizer is disabled by default: --vision_only runs pure-pixel navigation unless --use_localizer is explicitly enabled
     effective_pixel_only = bool(pixel_only or (vision_only and not use_localizer and not block_doorways and not aliased_maze and not localizer_only))
     dev = select_device(device)
     prefix = f'videos/{spec.name}'
     default_dir = (
-        f'{prefix}_apartment_pixel_only' if effective_pixel_only
+        f'{prefix}_office_one_way_doors' if (use_office and one_way_doors)
+        else f'{prefix}_apartment_one_way_doors' if one_way_doors
+        else f'{prefix}_office_hyperbolic' if use_office
+        else f'{prefix}_apartment_pixel_only' if effective_pixel_only
         else f'{prefix}_aliased_maze_vision_only' if (aliased_maze and vision_only)
         else f'{prefix}_aliased_maze' if aliased_maze
         else f'{prefix}_apartment_vision_only_blocked_doors' if (vision_only and block_doorways)
@@ -3982,16 +4668,31 @@ def main(
         px = bool(pixel_only or saved.get('pixel_only', False))
         vo = bool(vision_only or saved.get('vision_only', False)) and not px and ('localizer' in saved)
         maze = bool(aliased_maze or saved.get('aliased_maze', False))
+        ow = bool(one_way_doors or saved.get('one_way_doors', False))
+        off = bool(office) if exists(office) else bool(saved.get('office', False))
+        eval_world = eval_robot.world
+        if off or 'base_half_w' in saved:
+            eval_world = eval_world.with_extent(float(saved.get('base_half_w', OFFICE_HALF_W)), float(saved.get('base_half_h', OFFICE_HALF_H)))
         eval_env = ApartmentEnv(
             LearnedCommandWalker(Path(default(phase1_ckpt, saved['walker_ckpt'])), robot = eval_robot),
             int(saved.get('layout_seed', layout_seed)), default(layout_path, saved.get('layout_path')),
-            220 if blk else (200 if maze else 180), seed + 9000,
-            robot = eval_robot, block_doorways = blk, door_block_prob = float(saved.get('door_block_prob', door_block_prob)), aliased_maze = maze,
+            260 if (off or ow) else (220 if blk else (200 if maze else 180)), seed + 9000,
+            robot = eval_robot, block_doorways = blk, door_block_prob = float(saved.get('door_block_prob', door_block_prob)),
+            aliased_maze = maze, office = off, one_way_doors = ow, world = eval_world,
             vision_size = int(saved.get('vision_shape', VISION_SHAPE)[-1]),
         )
         localizer = StereoVisualLocalizer.from_checkpoint(saved, dev) if vo else None
+        if 'teacher' in saved and 'actor' not in saved:
+            eval_policy_mod = LidarDoorwayTeacher(
+                int(saved.get('num_topos', 1)), dim_hidden = int(saved.get('dim_hidden', 384)), depth = int(saved.get('depth', 6)),
+                use_prev_act = bool(saved.get('use_prev_act', True)), smooth_alpha = float(saved.get('smooth_alpha', 0.65)),
+                world = eval_world,
+            ).to(dev)
+            eval_policy_mod.load_state_dict(saved['teacher'])
+        else:
+            eval_policy_mod = StereoVisionApartmentActor.from_checkpoint(saved, dev)
         return eval_and_report(
-            eval_env, StereoVisionApartmentActor.from_checkpoint(saved, dev), dev, f'Eval {eval_robot.display_name} ({eval_ckpt})',
+            eval_env, eval_policy_mod, dev, f'Eval {eval_robot.display_name} ({eval_ckpt})',
             out_dir if render_video else None, blocked = blk, show_routes = False, localizer = localizer,
         )
 
@@ -4014,7 +4715,9 @@ def main(
     ctx = RunCtx(
         walker_ckpt, out_dir, dev, np.random.default_rng(seed), robot = spec,
         layout_seed = layout_seed, layout_path = layout_path, block_doorways = block_doorways, door_block_prob = door_block_prob,
-        vision_only = vision_only and not effective_pixel_only, pixel_only = effective_pixel_only, aliased_maze = aliased_maze, distance_type = distance_type, hyperbolic_curvature = hyperbolic_curvature,
+        vision_only = vision_only and not effective_pixel_only, pixel_only = effective_pixel_only, aliased_maze = aliased_maze,
+        office = use_office, one_way_doors = one_way_doors,
+        distance_type = distance_type, hyperbolic_curvature = hyperbolic_curvature, hyperbolic_depth = hyperbolic_depth,
         wm_horizon = wm_horizon, render_video = render_video, vision_size = 32 if effective_pixel_only else VISION_H, seed = seed,
     )
     if effective_pixel_only:
@@ -4022,6 +4725,8 @@ def main(
     localizer = train_visual_localizer(ctx, localizer_iters, localizer_ckpt) if ((vision_only and (use_localizer or aliased_maze or block_doorways)) or localizer_only) else None
     if localizer_only:
         return dict(localizer_ckpt = str(out_dir / 'visual_localizer.pt'))
+    if one_way_doors and not vision_only:
+        return train_one_way_doors(ctx, phase2_iters, strict_col_start, eval_every)
     if not block_doorways:
         return train_standard(ctx, phase2_iters, strict_col_start, eval_every, localizer = localizer)
 

@@ -169,19 +169,31 @@ def unitree_go2_dir() -> Path:
 
 @dataclass(frozen = True)
 class WorldConfig:
-    """Scale-parameterized apartment geometry derived from a robot's physical scale."""
+    """Scale-parameterized apartment/office geometry derived from a robot's physical scale."""
     scale: float = 1.0
     robot_radius: float = 0.088
     grid_nx: int = GRID_NX
     grid_ny: int = GRID_NY
+    base_half_w: float = 2.10
+    base_half_h: float = 1.30
+
+    def with_extent(self, base_half_w: float, base_half_h: float) -> WorldConfig:
+        return WorldConfig(
+            scale = self.scale,
+            robot_radius = self.robot_radius,
+            grid_nx = max(1, int(round(2. * base_half_w / 0.04))),
+            grid_ny = max(1, int(round(2. * base_half_h / 0.04))),
+            base_half_w = float(base_half_w),
+            base_half_h = float(base_half_h),
+        )
 
     @property
     def half_w(self) -> float:
-        return 2.10 * self.scale
+        return self.base_half_w * self.scale
 
     @property
     def half_h(self) -> float:
-        return 1.30 * self.scale
+        return self.base_half_h * self.scale
 
     @property
     def pos_scale(self) -> tuple[float, float]:
