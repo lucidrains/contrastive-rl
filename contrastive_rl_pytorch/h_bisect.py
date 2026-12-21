@@ -8,7 +8,7 @@ from torch import Tensor, arange, cat, stack
 from torch.nn import LayerNorm, Linear, Module, Parameter, Sequential, SiLU
 import torch.nn.functional as F
 
-from einops import einsum, rearrange, reduce
+from einops import einsum, rearrange, reduce, repeat
 from torch_einops_utils.device import fallback_from
 
 # helpers
@@ -30,14 +30,17 @@ def _matrix_exp(t: Tensor) -> Tensor:
 def _cdist_exact(a: Tensor, b: Tensor) -> Tensor:
     return torch.cdist(a, b, p = 2., compute_mode = 'donot_use_mm_for_euclid_dist')
 
+def _sinhc_series(z_sq: Tensor) -> Tensor:
+    return 1. + z_sq * (1. / 6. + z_sq * (1. / 120. + z_sq * (1. / 5040. + z_sq / 362880.)))
+
 def _sinhc(z: Tensor) -> Tensor:
     z_sq = z.square()
     near_zero = z_sq < 0.0625
     safe_z = torch.where(near_zero, torch.ones_like(z), z)
-    series = 1. + z_sq * (1. / 6. + z_sq * (1. / 120. + z_sq / 5040.))
-    return torch.where(near_zero, series, safe_z.sinh() / safe_z)
+    small_z_sq = torch.where(near_zero, z_sq, torch.zeros_like(z_sq))
+    return torch.where(near_zero, _sinhc_series(small_z_sq), safe_z.sinh() / safe_z)
 
-# hyperboloid (Lorentz) model H^d_c - Klein et al. (2026) arXiv:2610.20009
+# hyperboloid (Lorentz) model - Klein et al. (2026) arXiv:2610.20009
 
 def safe_norm(t: Tensor) -> Tensor:
     sq = reduce(t.square(), '... d -> ...', 'sum')
@@ -45,25 +48,23 @@ def safe_norm(t: Tensor) -> Tensor:
     return torch.where(is_pos, torch.where(is_pos, sq, 1.).sqrt(), 0.)
 
 def lift_to_hyperboloid(x_s: Tensor, curvature = 0.5) -> Tensor:
-    # prepend time coordinate to place spatial vector on the hyperboloid
     x_0 = (reduce(x_s.square(), '... d -> ... 1', 'sum') + 1. / curvature).sqrt()
     return cat((x_0, x_s), dim = -1)
 
 def hyperboloid_expmap_0(u: Tensor, curvature = 0.5, max_z = 35.) -> Tensor:
-    # exponential map at the origin (uses Taylor series near zero)
     assert curvature > 0.
 
     z_sq = curvature * reduce(u.square(), '... d -> ... 1', 'sum')
     near_zero = z_sq < 0.0625
 
-    z = torch.where(near_zero, 1., z_sq).sqrt().clamp(max = max_z)
-    series = 1. + z_sq * (1. / 6. + z_sq * (1. / 120. + z_sq / 5040.))
-    sinhc = torch.where(near_zero, series, z.sinh() / z)
+    raw_z = torch.where(near_zero, 1., z_sq).sqrt()
+    z = raw_z.clamp(max = max_z)
+    small_z_sq = torch.where(near_zero, z_sq, torch.zeros_like(z_sq))
+    sinhc = torch.where(near_zero, _sinhc_series(small_z_sq), z.sinh() / raw_z)
 
     return lift_to_hyperboloid(sinhc * u, curvature)
 
 def hyperboloid_logmap_0(x: Tensor, curvature = 0.5) -> Tensor:
-    # exact inverse of hyperboloid_expmap_0: H^d_c -> T_o H^d_c (~ R^d)
     assert curvature > 0.
 
     sqrt_c = math.sqrt(curvature)
@@ -72,14 +73,13 @@ def hyperboloid_logmap_0(x: Tensor, curvature = 0.5) -> Tensor:
     near_zero = a < 1e-3
 
     safe_a = torch.where(near_zero, torch.ones_like(a), a)
-    a_sq = a.square()
-    series = 1. - a_sq / 6. + (3. / 40.) * a_sq.square()
+    small_a_sq = torch.where(near_zero, a, torch.zeros_like(a)).square()
+    series = 1. - small_a_sq / 6. + (3. / 40.) * small_a_sq.square()
     ratio = torch.where(near_zero, series, safe_a.asinh() / safe_a)
 
     return x_s * rearrange(ratio, '... -> ... 1')
 
 def hyperboloid_to_poincare(x: Tensor, curvature = 0.5, unit_ball = True) -> Tensor:
-    # stereographic projection from H^d_c to the Poincare ball (unit ball by default)
     assert curvature > 0.
 
     sqrt_c = math.sqrt(curvature)
@@ -103,7 +103,6 @@ def hyperboloid_geodesic_dist(
     smoothened = True,
     eps = 1e-15
 ) -> Tensor:
-    # cancellation-free hyperbolic geodesic distance
     assert curvature > 0.
 
     sqrt_c = math.sqrt(curvature)
@@ -133,20 +132,20 @@ def hyperboloid_geodesic_dist(
     return (2. / sqrt_c) * torch.hypot(radial, angular).asinh()
 
 def hyperboloid_midpoint(x: Tensor, y: Tensor, *, curvature = 0.5) -> Tensor:
-    # exact cancellation-free & overflow-free geodesic midpoint on H^d_c: (x + y) / (2 cosh(sqrt(c) d(x, y) / 2))
     assert curvature > 0.
 
     phi = rearrange(math.sqrt(curvature) * hyperboloid_geodesic_dist(x, y, curvature = curvature), '... -> ... 1')
-    w = (-0.5 * phi).exp() / (1. + (-phi).exp())
-    return lift_to_hyperboloid(w * (x[..., 1:] + y[..., 1:]), curvature)
+    weight = (-0.5 * phi).exp() / (1. + (-phi).exp())
+    return lift_to_hyperboloid(weight * (x[..., 1:] + y[..., 1:]), curvature)
 
 def _hslerp_weights(phi: Tensor, t: Tensor) -> tuple[Tensor, Tensor]:
     small = phi < 1e-3
     safe_phi = torch.where(small, torch.ones_like(phi), phi)
+    small_phi = torch.where(small, phi, torch.zeros_like(phi))
 
-    denom_small = _sinhc(phi)
-    wx_small = (1. - t) * _sinhc((1. - t) * phi) / denom_small
-    wy_small = t * _sinhc(t * phi) / denom_small
+    denom_small = _sinhc(small_phi)
+    wx_small = (1. - t) * _sinhc((1. - t) * small_phi) / denom_small
+    wy_small = t * _sinhc(t * small_phi) / denom_small
 
     denom_large = -torch.expm1(-2. * safe_phi)
     wx_large = (-t * safe_phi).exp() * (-torch.expm1(-2. * (1. - t) * safe_phi)) / denom_large
@@ -154,13 +153,15 @@ def _hslerp_weights(phi: Tensor, t: Tensor) -> tuple[Tensor, Tensor]:
 
     return torch.where(small, wx_small, wx_large), torch.where(small, wy_small, wy_large)
 
-def hslerp(x: Tensor, y: Tensor, t: Tensor, *, curvature = 0.5) -> Tensor:
-    # overflow-free constant-speed geodesic interpolation on H^d_c
+def hslerp(x: Tensor, y: Tensor, t: Tensor | float, *, curvature = 0.5) -> Tensor:
     assert curvature > 0.
 
     sqrt_c = math.sqrt(curvature)
+    t = t if torch.is_tensor(t) else torch.as_tensor(t, device = x.device, dtype = x.dtype)
 
-    if x.ndim == 1 and y.ndim == 1 and t.ndim == 1:
+    if t.ndim == 0:
+        x_b, y_b, t_b = x, y, t
+    elif x.ndim == 1 and y.ndim == 1 and t.ndim == 1:
         x_b, y_b, t_b = rearrange(x, 'd -> 1 d'), rearrange(y, 'd -> 1 d'), rearrange(t, 'k -> k 1')
     elif x.ndim == 2 and y.ndim == 2 and t.ndim == 1:
         x_b, y_b, t_b = rearrange(x, 'b d -> b 1 d'), rearrange(y, 'b d -> b 1 d'), rearrange(t, 'k -> 1 k 1')
@@ -174,25 +175,29 @@ def hslerp(x: Tensor, y: Tensor, t: Tensor, *, curvature = 0.5) -> Tensor:
 
 def _wrapped_normal_std(dphi: Tensor, alpha: float, sqrt_c: float, energy: str, eps: float) -> Tensor:
     dphi = dphi.clamp(min = eps)
+
     if energy == 'minkowski':
-        return (alpha / (2. * dphi.cosh())).sqrt()
-    coth = dphi.cosh() / dphi.sinh().clamp(min = eps)
-    return (alpha / (2. * sqrt_c * coth)).sqrt()
+        inv_cosh = (2. * (-dphi).exp()) / (1. + (-2. * dphi).exp())
+        return (0.5 * alpha * inv_cosh).sqrt()
+
+    return (0.5 * alpha * dphi.tanh() / sqrt_c).sqrt()
 
 def _sample_wrapped_normal(mean: Tensor, std: Tensor, curvature = 0.5, max_z = 35., generator = None) -> Tensor:
-    # parallel-transport u ~ N(0, std^2 I) from T_o H^d_c to T_mean H^d_c (norm is preserved: ||v||_L = ||u||_2)
     sqrt_c = math.sqrt(curvature)
     x0, xs = mean[..., :1], mean[..., 1:]
+
     u = torch.empty_like(xs).normal_(generator = generator) * std
+    raw_z = rearrange(sqrt_c * safe_norm(u), '... -> ... 1')
+    z = raw_z.clamp(max = max_z)
+    u = u * torch.where(raw_z > max_z, max_z / raw_z.clamp(min = 1e-12), torch.ones_like(raw_z))
+
     dot = reduce(xs * u, '... d -> ... 1', 'sum')
     vs = u + (curvature * dot / (sqrt_c * x0 + 1.).clamp(min = 1e-12)) * xs
-    z = rearrange((sqrt_c * safe_norm(u)).clamp(max = max_z), '... -> ... 1')
     return lift_to_hyperboloid(z.cosh() * xs + _sinhc(z) * vs, curvature)
 
-# Lorentz isometry group SO^+(1, d): hyperbolic analogue of Cayley SO(d) transition
+# lorentz isometry group SO^+(1, d)
 
 def lorentz_inverse(L: Tensor) -> Tensor:
-    # exact inverse of L in SO^+(1, d): L^{-1} = J L^T J
     Lt = L.transpose(-1, -2).clone()
     Lt[..., 0, 1:] = -Lt[..., 0, 1:]
     Lt[..., 1:, 0] = -Lt[..., 1:, 0]
@@ -203,7 +208,7 @@ class LorentzIsometry(Module):
         self,
         dim: int,
         *,
-        mode: str = 'full',             # 'full' | 'rotation' | 'boost'
+        mode: str = 'full',
         max_boost: float = 1.5
     ):
         super().__init__()
@@ -251,10 +256,9 @@ class LorentzIsometry(Module):
         y = einsum(L, x, 'i j, ... j -> ... i')
         return lift_to_hyperboloid(y[..., 1:], curvature) if exists(curvature) else y
 
-# H-Bisect: Bank-Free Recursive Hyperbolic Bisection (Gemini Neon et al.)
+# h-bisect: recursive hyperbolic bisection
 
 class HyperbolicMidpointNet(Module):
-    """Bank-free hyperbolic midpoint predictor M_theta(z0, zg[, cond]) -> H^d_c."""
     def __init__(
         self,
         dim: int,
@@ -278,9 +282,15 @@ class HyperbolicMidpointNet(Module):
         self.net = Sequential(*layers)
 
     def forward(self, z0: Tensor, zg: Tensor, cond: Tensor | None = None) -> Tensor:
+        assert exists(cond) == (self.dim_cond > 0), 'cond must be passed iff dim_cond > 0'
+
         p0 = hyperboloid_to_poincare(z0, curvature = self.curvature)
         pg = hyperboloid_to_poincare(zg, curvature = self.curvature)
         ray = l2norm(hyperboloid_midpoint(z0, zg, curvature = self.curvature)[..., 1:])
+
+        if exists(cond) and cond.ndim == 1 and p0.ndim > 1:
+            cond = cond.expand(*p0.shape[:-1], -1)
+
         feats = (p0, pg, ray, cond) if exists(cond) else (p0, pg, ray)
         return hyperboloid_expmap_0(self.net(cat(feats, dim = -1)), curvature = self.curvature)
 
@@ -288,36 +298,166 @@ class HyperbolicMidpointNet(Module):
         pred = self.forward(za, zb, cond = cond)
         return hyperboloid_geodesic_dist(pred, zm.detach(), curvature = self.curvature).mean()
 
+# h-bisect planning
+
 class HBisectPlan(NamedTuple):
     waypoints: Tensor
     num_waypoints: int
     selected_index: int | Tensor | None
     subgoal: Tensor | None
 
+def _select_lorentz_horizon(
+    z0: Tensor,
+    zg: Tensor,
+    lorentz,
+    *,
+    curvature: float,
+    num_waypoints: int | None,
+    max_k: int,
+    k_temperature: float,
+    energy: str,
+    unbatched: bool,
+    generator
+):
+    batch, device, dtype = z0.shape[0], z0.device, z0.dtype
+    is_module = isinstance(lorentz, LorentzIsometry)
+    num_candidates = max_k + 1
+
+    if is_module:
+        lorentz_gen = lorentz.generator().to(device = device, dtype = dtype)
+        lorentz_powers = lorentz.powers(num_candidates).to(device = device, dtype = dtype)
+    else:
+        lorentz_gen = None
+        L_mat = lorentz.to(device = device, dtype = dtype)
+        lorentz_powers = stack([torch.linalg.matrix_power(L_mat, i) for i in range(1, num_candidates + 1)])
+
+    transformed_goals = lift_to_hyperboloid(einsum(lorentz_powers, zg, 'k i j, b j -> b k i')[..., 1:], curvature)
+
+    if exists(num_waypoints):
+        k = int(num_waypoints)
+        target_comoving = transformed_goals[:, k]
+        k_eff = torch.full((batch,), float(k + 1), device = device, dtype = dtype)
+        return k, target_comoving, k_eff, lorentz_powers, lorentz_gen
+
+    z0_exp = rearrange(z0, 'b d -> b 1 d').expand_as(transformed_goals)
+
+    if energy == 'geodesic':
+        alignments = -hyperboloid_geodesic_dist(z0_exp, transformed_goals, curvature = curvature, smoothened = False)
+    else:
+        alignments = hyperboloid_minkowski_inner(z0_exp, transformed_goals)
+
+    if k_temperature > 0.:
+        probs = (alignments / k_temperature).softmax(dim = -1)
+        k_per_batch = rearrange(torch.multinomial(probs, 1, generator = generator), 'b 1 -> b')
+    else:
+        k_per_batch = alignments.argmax(dim = -1)
+
+    k = int(k_per_batch[0].item()) if unbatched else max_k
+
+    if unbatched or is_module:
+        target_comoving = transformed_goals[arange(batch, device = device), k_per_batch]
+        k_eff = (k_per_batch + 1).to(dtype)
+    else:
+        target_comoving = transformed_goals[:, k]
+        k_eff = torch.full((batch,), float(k + 1), device = device, dtype = dtype)
+
+    return k, target_comoving, k_eff, lorentz_powers, lorentz_gen
+
+def _recursive_bisect(
+    z0: Tensor,
+    zg: Tensor,
+    midpoint_fn,
+    k: int,
+    *,
+    cond: Tensor | None,
+    curvature: float,
+    alpha: float,
+    energy: str,
+    eps: float,
+    generator
+) -> Tensor:
+    sqrt_c = math.sqrt(curvature)
+    chain = [zg]
+    subgoal = zg
+    dist_to_subgoal = hyperboloid_geodesic_dist(z0, subgoal, curvature = curvature, smoothened = False)
+
+    for _ in range(k):
+        proposal = midpoint_fn(z0, subgoal, cond) if exists(cond) else midpoint_fn(z0, subgoal)
+
+        if alpha > 0.:
+            std = _wrapped_normal_std(0.5 * sqrt_c * dist_to_subgoal, alpha, sqrt_c, energy, eps)
+            proposal = _sample_wrapped_normal(proposal, rearrange(std, 'b -> b 1'), curvature = curvature, generator = generator)
+
+        dist_to_proposal = hyperboloid_geodesic_dist(z0, proposal, curvature = curvature, smoothened = False)
+        closer = (dist_to_proposal > 1e-4) & (dist_to_proposal < dist_to_subgoal - 1e-4)
+
+        subgoal = torch.where(rearrange(closer, 'b -> b 1'), proposal, subgoal)
+        dist_to_subgoal = torch.where(closer, dist_to_proposal, dist_to_subgoal)
+        chain.append(subgoal)
+
+    chain.reverse()
+    return stack(chain, dim = 1)
+
+def _hslerp_waypoints(
+    z0: Tensor,
+    zg: Tensor,
+    target_comoving: Tensor,
+    k: int,
+    *,
+    curvature: float,
+    alpha: float,
+    energy: str,
+    eps: float,
+    lorentz_powers: Tensor | None,
+    lorentz_gen: Tensor | None,
+    k_eff: Tensor | None,
+    per_batch_lorentz: bool,
+    generator
+) -> Tensor:
+    device, dtype = z0.device, z0.dtype
+    sqrt_c = math.sqrt(curvature)
+
+    t = arange(1, k + 1, device = device, dtype = dtype) / (k + 1)
+    comoving = hslerp(z0, target_comoving, t, curvature = curvature)
+
+    if alpha > 0.:
+        dphi = sqrt_c * hyperboloid_geodesic_dist(z0, target_comoving, curvature = curvature, smoothened = False) / (k + 1)
+        std = _wrapped_normal_std(dphi, alpha, sqrt_c, energy, eps)
+        comoving = _sample_wrapped_normal(comoving, rearrange(std, 'b -> b 1 1'), curvature = curvature, generator = generator)
+
+    if exists(lorentz_powers):
+        if per_batch_lorentz:
+            exps = -(rearrange(t, 'k -> 1 k') * rearrange(k_eff, 'b -> b 1'))
+            L_inv = _matrix_exp(rearrange(exps, 'b k -> b k 1 1') * rearrange(lorentz_gen, 'i j -> 1 1 i j'))
+            means = lift_to_hyperboloid(einsum(L_inv, comoving, 'b k i j, b k j -> b k i')[..., 1:], curvature)
+        else:
+            L_inv = lorentz_inverse(lorentz_powers[:k])
+            means = lift_to_hyperboloid(einsum(L_inv, comoving, 'k i j, b k j -> b k i')[..., 1:], curvature)
+    else:
+        means = comoving
+
+    return cat((means, rearrange(zg, 'b d -> b 1 d')), dim = 1)
+
 def h_bisect_plan(
     state_embed: Tensor,
     goal_embed: Tensor,
-    midpoint_fn = None,                 # HyperbolicMidpointNet(z0, zg[, cond]) -> H^d_c (omit for closed-form H-Slerp)
+    midpoint_fn = None,
     *,
-    lorentz = None,                     # optional LorentzIsometry or (d+1, d+1) SO^+(1, d) matrix
-    cond: Tensor | None = None,         # optional belief / context passed to midpoint_fn
+    lorentz = None,
+    cond: Tensor | None = None,
     curvature = 0.5,
-    num_waypoints = None,               # K (bisection depth), None -> infer
-    max_num_waypoints = 4,              # K_max
-    k_temperature = 0.1,                # eta, 0. -> argmax (when lorentz is provided)
-    alpha = 0.,                         # wrapped-normal exploration weight, 0. -> deterministic
-    threshold = -2.,                    # epsilon on score (higher = more reachable, e.g. -d_H >= threshold)
-    energy = 'geodesic',                # 'geodesic' | 'minkowski'
+    num_waypoints = None,
+    max_num_waypoints = 4,
+    k_temperature = 0.1,
+    alpha = 0.,
+    threshold = -2.,
+    energy = 'geodesic',
     eps = 1e-7,
-    score_fn = None,                    # (state, waypoints) -> score (higher = more reachable)
+    score_fn = None,
     generator = None
 ) -> HBisectPlan:
-    """
-    H-Bisect: bank-free recursive hyperbolic waypoint planning on H^d_c (Gemini Neon et al.).
-    Drop-in hyperbolic counterpart to `c_slerp_plan`; accepts 1D `(d + 1,)` or batched 2D `(b, d + 1)`.
-    """
-    assert state_embed.ndim in (1, 2) and goal_embed.shape == state_embed.shape
-    assert curvature > 0. and 0 <= default(num_waypoints, max_num_waypoints) and alpha >= 0.
+    assert state_embed.ndim in (1, 2) and state_embed.shape[-1] >= 2 and goal_embed.shape == state_embed.shape
+    assert curvature > 0. and 0 <= default(num_waypoints, max_num_waypoints) and k_temperature >= 0. and alpha >= 0.
     assert energy in ('geodesic', 'minkowski')
 
     unbatched = state_embed.ndim == 1
@@ -325,106 +465,66 @@ def h_bisect_plan(
 
     if unbatched:
         z0, zg = rearrange(z0, 'd -> 1 d'), rearrange(zg, 'd -> 1 d')
-        cond = rearrange(cond, 'd -> 1 d') if (exists(cond) and cond.ndim == 1) else cond
 
-    batch, device, dtype = z0.shape[0], z0.device, z0.dtype
-    sqrt_c = math.sqrt(curvature)
+    batch = z0.shape[0]
+    if exists(cond) and cond.ndim == 1:
+        cond = repeat(cond, 'd -> b d', b = batch)
+
     max_k = int(default(num_waypoints, max_num_waypoints))
+    need_lorentz = exists(lorentz) and (not exists(midpoint_fn) or (unbatched and not exists(num_waypoints)))
 
-    has_lorentz = exists(lorentz)
-    is_lorentz_module = isinstance(lorentz, LorentzIsometry)
-    lorentz_powers = lorentz_gen = k_eff = None
-    target_comoving = zg
-    k = max_k
+    if need_lorentz:
+        k, target_comoving, k_eff, lorentz_powers, lorentz_gen = _select_lorentz_horizon(
+            z0,
+            zg,
+            lorentz,
+            curvature = curvature,
+            num_waypoints = num_waypoints,
+            max_k = max_k,
+            k_temperature = k_temperature,
+            energy = energy,
+            unbatched = unbatched,
+            generator = generator
+        )
+    else:
+        k, target_comoving = max_k, zg
+        k_eff = lorentz_powers = lorentz_gen = None
 
-    # K-selection via Lorentz powers L^{k+1} (mirrors C-Slerp eqs. 12 - 14)
-
-    if has_lorentz:
-        num_cand = max_k + 1
-        if is_lorentz_module:
-            lorentz_gen = lorentz.generator().to(device = device, dtype = dtype)
-            lorentz_powers = lorentz.powers(num_cand).to(device = device, dtype = dtype)
-        else:
-            L_mat = lorentz.to(device = device, dtype = dtype)
-            lorentz_powers = stack([torch.linalg.matrix_power(L_mat, i) for i in range(1, num_cand + 1)])
-
-        transformed_goals = lift_to_hyperboloid(einsum(lorentz_powers, zg, 'k i j, b j -> b k i')[..., 1:], curvature)
-
-        if exists(num_waypoints):
-            k = int(num_waypoints)
-            target_comoving = transformed_goals[:, k]
-            k_eff = torch.full((batch,), float(k + 1), device = device, dtype = dtype)
-        else:
-            z0_exp = rearrange(z0, 'b d -> b 1 d').expand_as(transformed_goals)
-            alignments = (
-                -hyperboloid_geodesic_dist(z0_exp, transformed_goals, curvature = curvature, smoothened = False)
-                if energy == 'geodesic'
-                else hyperboloid_minkowski_inner(z0_exp, transformed_goals)
-            )
-
-            if k_temperature > 0.:
-                probs = (alignments / k_temperature).softmax(dim = -1)
-                k_per_b = rearrange(torch.multinomial(probs, 1, generator = generator), 'b 1 -> b')
-            else:
-                k_per_b = alignments.argmax(dim = -1)
-
-            k = int(k_per_b[0].item()) if unbatched else max_k
-            if unbatched or is_lorentz_module:
-                target_comoving = transformed_goals[arange(batch, device = device), k_per_b]
-                k_eff = (k_per_b + 1).to(dtype)
-            else:
-                target_comoving = transformed_goals[:, k]
-                k_eff = torch.full((batch,), float(k + 1), device = device, dtype = dtype)
-
-    # generate K interior waypoints on H^d_c
+    # generate waypoints
 
     if k == 0:
         waypoints = rearrange(zg, 'b d -> b 1 d')
     elif exists(midpoint_fn):
-        # recursive hyperbolic bisection: w_0 = z_g, w_m = M_theta(z_0, w_{m-1}[, cond])
-        chain = [zg]
-        sub = zg
-        d_cur_sub = hyperboloid_geodesic_dist(z0, sub, curvature = curvature, smoothened = False)
-
-        for _ in range(k):
-            nxt = midpoint_fn(z0, sub, cond) if exists(cond) else midpoint_fn(z0, sub)
-
-            if alpha > 0.:
-                std = _wrapped_normal_std(0.5 * sqrt_c * d_cur_sub, alpha, sqrt_c, energy, eps)
-                nxt = _sample_wrapped_normal(nxt, rearrange(std, 'b -> b 1'), curvature = curvature, generator = generator)
-
-            d_cur_nxt = hyperboloid_geodesic_dist(z0, nxt, curvature = curvature, smoothened = False)
-            valid = (d_cur_nxt > 1e-4) & (d_cur_nxt < d_cur_sub - 1e-4)
-            sub = torch.where(rearrange(valid, 'b -> b 1'), nxt, sub)
-            d_cur_sub = torch.where(valid, d_cur_nxt, d_cur_sub)
-            chain.append(sub)
-
-        chain.reverse()
-        waypoints = stack(chain, dim = 1)
+        waypoints = _recursive_bisect(
+            z0,
+            zg,
+            midpoint_fn,
+            k,
+            cond = cond,
+            curvature = curvature,
+            alpha = alpha,
+            energy = energy,
+            eps = eps,
+            generator = generator
+        )
     else:
-        # closed-form ambient hyperbolic slerp (H-Slerp / HC-Slerp)
-        t = arange(1, k + 1, device = device, dtype = dtype) / (k + 1)
-        comoving = hslerp(z0, target_comoving, t, curvature = curvature)
+        waypoints = _hslerp_waypoints(
+            z0,
+            zg,
+            target_comoving,
+            k,
+            curvature = curvature,
+            alpha = alpha,
+            energy = energy,
+            eps = eps,
+            lorentz_powers = lorentz_powers,
+            lorentz_gen = lorentz_gen,
+            k_eff = k_eff,
+            per_batch_lorentz = exists(lorentz_gen) and not exists(num_waypoints) and not unbatched,
+            generator = generator
+        )
 
-        if alpha > 0.:
-            dphi = sqrt_c * hyperboloid_geodesic_dist(z0, target_comoving, curvature = curvature, smoothened = False) / (k + 1)
-            std = _wrapped_normal_std(dphi, alpha, sqrt_c, energy, eps)
-            comoving = _sample_wrapped_normal(comoving, rearrange(std, 'b -> b 1 1'), curvature = curvature, generator = generator)
-
-        if has_lorentz:
-            if is_lorentz_module and not exists(num_waypoints):
-                exps = -(rearrange(t, 'k -> 1 k') * rearrange(k_eff, 'b -> b 1'))
-                L_inv = _matrix_exp(rearrange(exps, 'b k -> b k 1 1') * rearrange(lorentz_gen, 'i j -> 1 1 i j'))
-                means = lift_to_hyperboloid(einsum(L_inv, comoving, 'b k i j, b k j -> b k i')[..., 1:], curvature)
-            else:
-                L_inv = lorentz_inverse(lorentz_powers[:k])
-                means = lift_to_hyperboloid(einsum(L_inv, comoving, 'k i j, b k j -> b k i')[..., 1:], curvature)
-        else:
-            means = comoving
-
-        waypoints = cat((means, rearrange(zg, 'b d -> b 1 d')), dim = 1)
-
-    # furthest reachable waypoint, eq. 15
+    # furthest reachable waypoint
 
     if unbatched:
         z0, waypoints = z0[0], waypoints[0]
@@ -433,13 +533,13 @@ def h_bisect_plan(
     selected_index = subgoal = None
 
     if exists(scores):
-        positions = arange(k + 1, device = device)
+        positions = arange(k + 1, device = scores.device)
         selected_index = torch.where(scores >= threshold, positions, -1).max(dim = -1).values.clamp(min = 0)
 
         if unbatched:
             selected_index = selected_index.item()
             subgoal = waypoints[selected_index]
         else:
-            subgoal = waypoints[arange(batch, device = device), selected_index]
+            subgoal = waypoints[arange(batch, device = z0.device), selected_index]
 
     return HBisectPlan(waypoints, k, selected_index, subgoal)

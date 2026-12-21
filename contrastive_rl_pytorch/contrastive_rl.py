@@ -29,8 +29,7 @@ from contrastive_rl_pytorch.h_bisect import (
     hyperboloid_geodesic_dist,
     hyperboloid_logmap_0,
     hyperboloid_minkowski_inner,
-    lift_to_hyperboloid,
-    safe_norm
+    lift_to_hyperboloid
 )
 from contrastive_rl_pytorch.survival import (
     calc_survival_targets,
@@ -2092,9 +2091,10 @@ class WorldModelPlanner:
             assert getattr(cl, 'use_hyperbolic', False), 'h-bisect planning requires a hyperbolic contrastive critic'
             assert not exists(cl.phi_hyp), 'h-bisect world model planning requires hyperbolic_depth = 0'
 
-            curvature = cl.hyperbolic_curvature
             hb_kwargs = dict(self.h_bisect_kwargs)
-            hb_kwargs.setdefault('curvature', curvature)
+            curvature = hb_kwargs.setdefault('curvature', cl.hyperbolic_curvature)
+            hb_kwargs.setdefault('energy', cl.hyperbolic_energy)
+            hb_kwargs.setdefault('lorentz', model.lorentz)
             if exists(midpoint_fn):
                 hb_kwargs['midpoint_fn'] = midpoint_fn
             if exists(cond):
@@ -2103,7 +2103,6 @@ class WorldModelPlanner:
             plan = h_bisect_plan(
                 hyperboloid_expmap_0(state_embed, curvature = curvature),
                 hyperboloid_expmap_0(goal_embed, curvature = curvature),
-                lorentz = model.lorentz,
                 score_fn = lambda _, h_wps: self._waypoint_scores(state_embed, hyperboloid_logmap_0(h_wps, curvature = curvature)),
                 **hb_kwargs
             )

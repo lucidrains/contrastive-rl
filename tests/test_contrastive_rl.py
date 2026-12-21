@@ -1,4 +1,5 @@
 import copy
+import math
 import pytest
 param = pytest.mark.parametrize
 
@@ -1618,14 +1619,32 @@ def test_h_bisect_primitives_and_lorentz(curvature):
 
     mid = hyperboloid_midpoint(x[0], y[0], curvature = curvature)
     assert torch.allclose(mid, pts[2], atol = 1e-8)
+    assert torch.allclose(hslerp(x[0], y[0], 0.5, curvature = curvature), mid, atol = 1e-8)
 
-    # large-radius float32 stability (no cancellation when x == y at r ~ 1e4)
+    # large-radius float32 stability (no cancellation or overflow)
 
     far_u = torch.randn(4, dim) * 14.
     far_x = hyperboloid_expmap_0(far_u, curvature = curvature)
     far_mid = hyperboloid_midpoint(far_x, far_x, curvature = curvature)
     assert torch.isfinite(far_mid).all()
     assert torch.allclose(far_mid, far_x, rtol = 1e-5, atol = 1e-5)
+
+    huge_u = (torch.randn(4, dim) * 1e6).requires_grad_(True)
+    huge_x = hyperboloid_expmap_0(huge_u, curvature = curvature)
+    assert torch.isfinite(huge_x).all()
+    huge_x.sum().backward()
+    assert torch.isfinite(huge_u.grad).all()
+
+    from contrastive_rl_pytorch.h_bisect import _hslerp_weights, _wrapped_normal_std
+
+    for energy in ('geodesic', 'minkowski'):
+        std = _wrapped_normal_std(torch.tensor(100.), 1., math.sqrt(curvature), energy, 1e-7)
+        assert torch.isfinite(std)
+
+    phi_large = torch.tensor([100.], requires_grad = True)
+    wx, wy = _hslerp_weights(phi_large, torch.tensor([0.5]))
+    (wx + wy).backward()
+    assert torch.isfinite(wx) and torch.isfinite(wy) and torch.isfinite(phi_large.grad)
 
     # LorentzIsometry stays in SO^+(1, d) and preserves hyperbolic geodesic distances
 
@@ -1719,6 +1738,19 @@ def test_h_bisect_plan_e2e():
         assert mplan_2d.subgoal.shape == (5, dim + 1)
         assert torch.isfinite(mplan_2d.subgoal).all()
 
+        mplan_2d_shared_cond = h_bisect_plan(
+            pts[:5],
+            pts[5:10],
+            mid_net,
+            cond = cond[0],
+            curvature = curvature,
+            num_waypoints = 3,
+            threshold = -2.,
+            score_fn = batched_score
+        )
+        assert mplan_2d_shared_cond.waypoints.shape == (5, 4, dim + 1)
+        assert torch.isfinite(mplan_2d_shared_cond.subgoal).all()
+
     # 3. Lorentz isometry SO^+(1, d) with closed-form HC-Slerp
 
     lorentz = LorentzIsometry(dim, mode = 'full')
@@ -1803,3 +1835,34 @@ def test_lorentz_critic_and_world_model_planner_h_bisect():
     assert hb_plan.waypoints.shape == (4, dim_embed + 1)
     assert hb_plan.subgoal.shape == (dim_embed + 1,)
     assert torch.isfinite(hb_plan.score)
+
+    # minkowski energy critic propagates energy to h_bisect_plan
+
+    cl_mink = ContrastiveLearning(
+        use_hyperbolic = True,
+        hyperbolic_curvature = 0.5,
+        hyperbolic_energy = 'minkowski',
+        lorentz_dim = dim_embed
+    )
+    model_mink = ContrastiveWorldModel(
+        state_encoder,
+        action_dim = action_dim,
+        dim_embed = dim_embed,
+        contrastive_learn = cl_mink,
+        discrete_action = True,
+        dim_hidden = 32
+    )
+    planner_mink = WorldModelPlanner(
+        model_mink,
+        horizon = 2,
+        num_samples = 16,
+        num_elites = 4,
+        num_iters = 2,
+        discrete_action = True,
+        num_actions = action_dim,
+        use_h_bisect = True,
+        h_bisect_kwargs = dict(max_num_waypoints = 3, alpha = 0.1, threshold = -5.)
+    )
+    mink_plan = planner_mink.plan(state[0], goal[0])
+    assert mink_plan.actions.shape == (2,)
+    assert torch.isfinite(mink_plan.score)
