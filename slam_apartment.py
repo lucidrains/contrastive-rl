@@ -16,7 +16,7 @@
 #     "torch>=2.5",
 #     "torch-einops-utils>=0.2.10",
 #     "tqdm",
-#     "vit-pytorch>=1.27.1",
+#     "vit-pytorch>=1.27.4",
 #     "x-mlps-pytorch>=0.7.2",
 # ]
 #
@@ -28,7 +28,7 @@
 Real2Sim2Real phone-SLAM to structured apartment layout for generalized robot navigation
 (Unitree Go2 quadruped, MicroDuck biped, or custom MJCF via `apartment_robots.py`).
 
-  1. Streaming `TTTWrapper(SemanticVGGT)` (`vit-pytorch>=1.27.1`) processes 48x64 wide-angle
+  1. Streaming `TTTWrapper(SemanticVGGT)` (`vit-pytorch>=1.27.4`) processes 48x64 wide-angle
      phone walkthroughs as overlapping local submaps (`chunk_size = 5, overlap = 2`), adapting
      fast weights online via overlap depth, semantic, and relative-motion consistency.
   2. Coarse-to-fine 3D RGB-D + semantic direct alignment, cross-room `place_emb` loop closures,
@@ -923,7 +923,7 @@ def render_phone_scan(
     )
 
 
-# streaming SemanticVGGT + TTTWrapper (public vit-pytorch>=1.27.1)
+# streaming SemanticVGGT + TTTWrapper (public vit-pytorch>=1.27.4)
 
 class SemanticVGGTOutput(NamedTuple):
     pose_enc: Tensor        # (B, T, 5) chunk-local [dx, dy, z, cos, sin] relative to chunk Frame 0
@@ -942,14 +942,16 @@ class SemanticVGGT(nn.Module):
     Adds explicit 12x16 all-pairs spatial correlation feeding `VGGT.camera_head` + `rel_head`,
     5-class semantic segmentation, pairwise overlap detection, and cross-room `place_emb`.
     """
-    def __init__(self, dim: int = 128, depth: int = 4, heads: int = 4, dense_dim: int = 48, camera_iters: int = 3):
+    def __init__(self, dim: int = 128, depth: int = 4, heads: int = 4, dense_dim: int = 48, camera_iters: int = 3, permutation_equivariant: bool = True):
         super().__init__()
         self.dim, self.depth_layers, self.heads, self.dense_dim, self.camera_iters = dim, depth, heads, dense_dim, camera_iters
+        self.permutation_equivariant = permutation_equivariant
         cam_dim = 2 * dim
         self.vggt = VGGT(
             dim = dim, depth = depth, heads = heads, dim_head = dim // heads,
             patch_size = 8, channels = 6,
             num_register_tokens = 2, dense_dim = dense_dim, attn_res = False,
+            permutation_equivariant = permutation_equivariant,
             enable_camera = True, enable_depth = True, enable_point = False, enable_track = False,
             pose_spec = ((3, identity), (2, l2norm)), camera_depth = 2, camera_iters = camera_iters,
         )
@@ -1059,9 +1061,10 @@ def _overlap_ttt_inner_loss(out: SemanticVGGTOutput, _chunk: Tensor, prev_out: S
 
 def build_streaming_vggt_ttt(
     dim: int = 128, depth: int = 4, heads: int = 4, dense_dim: int = 48,
+    permutation_equivariant: bool = True,
     chunk_size: int = CHUNK_SIZE, chunk_overlap: int = CHUNK_OVERLAP, tbptt_steps: int = 3,
 ) -> TTTWrapper:
-    net = SemanticVGGT(dim = dim, depth = depth, heads = heads, dense_dim = dense_dim)
+    net = SemanticVGGT(dim = dim, depth = depth, heads = heads, dense_dim = dense_dim, permutation_equivariant = permutation_equivariant)
     return TTTWrapper(
         net,
         ttt_modules = (net.vggt.aggregator.layers[-1][1][3],),
@@ -2854,7 +2857,7 @@ def save_slam_checkpoint(path: Path, vggt_ttt: TTTWrapper, bev_net: BEVLayoutNet
     net: SemanticVGGT = vggt_ttt.net
     torch.save(dict(
         version = 2,
-        vggt_cfg = dict(dim = net.dim, depth = net.depth_layers, heads = net.heads, dense_dim = net.dense_dim),
+        vggt_cfg = dict(dim = net.dim, depth = net.depth_layers, heads = net.heads, dense_dim = net.dense_dim, permutation_equivariant = net.permutation_equivariant),
         bev_cfg = dict(c_in = bev_net.c_in, c_base = bev_net.c_base),
         vggt_ttt = vggt_ttt.state_dict(),
         bev_net = bev_net.state_dict(),
@@ -2864,7 +2867,8 @@ def save_slam_checkpoint(path: Path, vggt_ttt: TTTWrapper, bev_net: BEVLayoutNet
 
 def load_slam_checkpoint(path: Path, device: torch.device) -> tuple[TTTWrapper, BEVLayoutNet, dict]:
     saved = torch.load(path, map_location = device, weights_only = False)
-    vggt_ttt = build_streaming_vggt_ttt(**saved['vggt_cfg']).to(device)
+    vggt_cfg = {'permutation_equivariant': False, **saved['vggt_cfg']}
+    vggt_ttt = build_streaming_vggt_ttt(**vggt_cfg).to(device)
     vggt_ttt.load_state_dict(saved['vggt_ttt'])
     vggt_ttt.eval()
     bev_net = BEVLayoutNet(**saved['bev_cfg']).to(device)
@@ -3221,7 +3225,7 @@ class ApartmentSLAMCLI:
         vggt_ttt = train_vggt_ttt(tr_ds, va_ds, dev, iters = vggt_iters, eval_every = max(100, vggt_iters // 6))
         ev_v = eval_vggt_ttt(vggt_ttt, va_ds, dev)
         print(f'[Stage 1 Best] depth={ev_v["depth_cm"]:.2f}cm | sem={ev_v["sem_acc"]:.1f}% | yaw={ev_v["step_yaw_deg"]:.2f}° | place@1={ev_v["place_p1"]:.1f}% | ov={ev_v["ov_acc"]:.1f}%', flush = True)
-        torch.save(dict(vggt_cfg = dict(dim = vggt_ttt.net.dim, depth = vggt_ttt.net.depth_layers, heads = vggt_ttt.net.heads, dense_dim = vggt_ttt.net.dense_dim), vggt_ttt = vggt_ttt.state_dict(), stage1 = ev_v), out_p / 'vggt_ttt_stage1.pt')
+        torch.save(dict(vggt_cfg = dict(dim = vggt_ttt.net.dim, depth = vggt_ttt.net.depth_layers, heads = vggt_ttt.net.heads, dense_dim = vggt_ttt.net.dense_dim, permutation_equivariant = vggt_ttt.net.permutation_equivariant), vggt_ttt = vggt_ttt.state_dict(), stage1 = ev_v), out_p / 'vggt_ttt_stage1.pt')
 
         tr_bevs = _build_training_bevs(vggt_ttt, tr_ds, dev, jitter_ratio = 0.55)
         va_bevs = _build_training_bevs(vggt_ttt, va_ds, dev, jitter_ratio = 0.25)

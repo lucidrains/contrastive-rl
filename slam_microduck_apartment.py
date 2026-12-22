@@ -16,7 +16,7 @@
 #     "torch>=2.5",
 #     "torch-einops-utils>=0.2.10",
 #     "tqdm",
-#     "vit-pytorch>=1.27.1",
+#     "vit-pytorch>=1.27.4",
 #     "x-mlps-pytorch>=0.7.2",
 # ]
 #

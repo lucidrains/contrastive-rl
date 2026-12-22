@@ -221,6 +221,24 @@ $ uv run train_microduck_apartment.py --block_doorways
 $ uv run train_microduck_apartment.py --vision_only
 ```
 
+### asimov-1 humanoid apartment navigation (wip)
+
+25-DOF [Asimov-1](https://github.com/asimovinc/asimov-1) humanoid navigating a 5-room [SceneSmith](https://github.com/nepfaff/scenesmith) apartment (`House/scene_195`) with rigid-body contacts and fail-on-first-collision evaluation. Composable SuperMimic locomotion skills (`gait`, `turn`, `backwalk`, `stand`) are orchestrated by hyperbolic geodesic [LatentRolloutContrastiveRL](https://arxiv.org/abs/2610.20009) + Safe-CRL (`80%` zero-collision reach, `0%` falls across 20 cross-room routes):
+
+<a href="./assets/asimov_apartment.mp4"><img src="./assets/asimov_apartment.webp" width="720px"></img></a>
+
+Learned hyperbolic geodesic distance map across the 5-room apartment (`c = 0.5`):
+
+<img src="./assets/asimov_geodesic_distance_map.png" width="560px"></img>
+
+```shell
+$ uv run train_asimov_skills.py train --skill gait
+$ uv run train_asimov_skills.py train --skill turn --resume_from ./skills/asimov/gait.pt
+$ uv run train_asimov_skills.py train --skill backwalk --resume_from ./skills/asimov/gait.pt
+
+$ uv run train_asimov_apartment.py train --train_vision False
+```
+
 ### real2sim2real via phone-slam
 
 For controllable navigation of a robot in your apartment/home: simulated handheld phone walkthrough (`48x64` RGB + IMU) -> streaming `TTTWrapper(SemanticVGGT)` ([VGGT](https://arxiv.org/abs/2503.11651) + [end-to-end TTT](https://arxiv.org/abs/2512.23675) via `vit-pytorch`) + `BEVLayoutNet` -> vectorized `slam_layout.json` -> pure-pixel `32x32` stereo `VisionSimba + GRU` policy trained strictly inside the scanned layout under `sim2real_dr` (no localizer, pose, or LiDAR) -> zero-shot transfer back to the unseen ground-truth apartment with unseen clutter.
