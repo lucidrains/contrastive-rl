@@ -221,22 +221,32 @@ $ uv run train_microduck_apartment.py --block_doorways
 $ uv run train_microduck_apartment.py --vision_only
 ```
 
-### asimov-1 humanoid apartment navigation (wip)
+### asimov-1 humanoid apartment navigation
 
-25-DOF [Asimov-1](https://github.com/asimovinc/asimov-1) humanoid navigating a 5-room [SceneSmith](https://github.com/nepfaff/scenesmith) apartment (`House/scene_195`) with rigid-body contacts and fail-on-first-collision evaluation. Composable SuperMimic locomotion skills (`gait`, `turn`, `backwalk`, `stand`) are orchestrated by hyperbolic geodesic [LatentRolloutContrastiveRL](https://arxiv.org/abs/2610.20009) + Safe-CRL (`80%` zero-collision reach, `0%` falls across 20 cross-room routes):
+25-DOF [Asimov-1](https://github.com/asimovinc/asimov-1) humanoid navigating a 5-room [SceneSmith](https://github.com/nepfaff/scenesmith) apartment (`House/scene_195`) with rigid-body contacts and strict fail-on-first-collision evaluation. A unified omnidirectional SuperMimic locomotion policy (`omni.pt`: continuous 3D `(vx, vy, wz)` forward walking, lateral obstacle strafing, low-drift turning, backwalking, and stopping) is hardened with asymmetric `sim_context` PhysicsDR, critic- and lean-targeted impulsive shoves, sustained torso wrenches, and imagined world-model perturbations (`100%` survival across `8/9` OOD physics and force benchmarks including `0.40 m/s` shoves, `80 N` wrenches, `0.75x` weak servos, and combined OOD + push).
+
+Orchestrated at `4.2 Hz` by hyperbolic geodesic [LatentRolloutContrastiveRL](https://arxiv.org/abs/2610.20009) + 2-segment Latent CEM-AWR + Safe-CRL, then distilled via DAgger + latent alignment into a recurrent 4-camera permutation-equivariant `VGGTAggregator (pi^3) + GRU` policy (zero LiDAR at eval): **`20/20` (`100%`, `0.998` SPL, `0%` falls)** strict zero-collision reach (`10%` blind-camera ablation), **`58/60` (`96.7%`, `0.962` SPL, `0%` falls)** across unseen cross-room routes, and **`95–100%`** zero-collision reach under live mid-corridor `0.28 m/s` shoves and sustained `75 N` torso wrenches:
 
 <a href="./assets/asimov_apartment.mp4"><img src="./assets/asimov_apartment.webp" width="720px"></img></a>
+
+Live in-apartment adversarial push recovery (`0.38 m/s` mid-corridor shoves, pure 4-camera vision):
+
+<a href="./assets/asimov_apartment_push.mp4"><img src="./assets/asimov_apartment_push.webp" width="720px"></img></a>
 
 Learned hyperbolic geodesic distance map across the 5-room apartment (`c = 0.5`):
 
 <img src="./assets/asimov_geodesic_distance_map.png" width="560px"></img>
 
 ```shell
-$ uv run train_asimov_skills.py train --skill gait
-$ uv run train_asimov_skills.py train --skill turn --resume_from ./skills/asimov/gait.pt
-$ uv run train_asimov_skills.py train --skill backwalk --resume_from ./skills/asimov/gait.pt
+# train unified adversarially-hardened omnidirectional locomotion policy
+$ uv run train_asimov_skills.py train --skill omni
+$ uv run train_asimov_skills.py eval_robustness
 
-$ uv run train_asimov_apartment.py train --train_vision False
+# train Stage 2A (Hyperbolic CRL + 2-segment Latent CEM) + Stage 2B (4-cam VGGT-pi3)
+$ uv run train_asimov_apartment.py train
+
+# evaluate live in-apartment adversarial push stress
+$ uv run train_asimov_apartment.py eval_push_stress
 ```
 
 ### real2sim2real via phone-slam
