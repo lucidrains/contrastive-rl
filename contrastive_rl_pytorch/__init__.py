@@ -72,12 +72,16 @@ from contrastive_rl_pytorch.latent_world_model import (
 
 from contrastive_rl_pytorch.survival import (
     SurvivalTargets,
+    MultiSurvivalTargets,
     SurvivalPredictor,
+    TwinSurvivalPredictor,
     extract_success_from_info,
     is_catastrophic_failure,
     survived_from_gym,
     calc_survival_targets,
+    calc_multi_survival_targets,
     survival_distance_penalty,
+    multi_survival_distance_penalty,
     survival_bce_loss
 )
 
@@ -140,11 +144,15 @@ __all__ = [
     'sample_discount',
     'default_discount_transform',
     'SurvivalTargets',
+    'MultiSurvivalTargets',
     'SurvivalPredictor',
+    'TwinSurvivalPredictor',
     'extract_success_from_info',
     'is_catastrophic_failure',
     'survived_from_gym',
     'calc_survival_targets',
+    'calc_multi_survival_targets',
     'survival_distance_penalty',
+    'multi_survival_distance_penalty',
     'survival_bce_loss'
 ]

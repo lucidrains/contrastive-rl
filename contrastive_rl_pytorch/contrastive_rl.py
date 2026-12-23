@@ -33,6 +33,7 @@ from contrastive_rl_pytorch.h_bisect import (
 )
 from contrastive_rl_pytorch.survival import (
     calc_survival_targets,
+    multi_survival_distance_penalty,
     squeeze_last_if_singleton,
     survival_bce_loss,
     survival_distance_penalty
@@ -1458,6 +1459,8 @@ class ActorTrainer(Module):
         action_adapter = None,
         survival_encoder: Module | None = None,
         survival_penalty_weight = 1.,
+        survival_head_weights = None,
+        survival_head_tolerances = None,
         survival_eps = 1e-6,
         num_action_candidates = 0,
         candidate_noise_std = 0.35,
@@ -1488,6 +1491,8 @@ class ActorTrainer(Module):
         self.discount_transform = discount_transform
         self.survival_encoder = survival_encoder
         self.survival_penalty_weight = survival_penalty_weight
+        self.survival_head_weights = survival_head_weights
+        self.survival_head_tolerances = survival_head_tolerances
         self.survival_eps = survival_eps
         self.num_action_candidates = num_action_candidates
         self.candidate_noise_std = candidate_noise_std
@@ -1610,8 +1615,17 @@ class ActorTrainer(Module):
             scores = contrastive_learn(encoder(critic_in), goal_embed, return_contrastive_score = True)
 
             if exists(survival_encoder):
-                surv_prob = squeeze_last_if_singleton(survival_encoder(critic_in)).sigmoid()
-                scores = scores - self.survival_penalty_weight * survival_distance_penalty(surv_prob, eps = self.survival_eps)
+                surv_logits = squeeze_last_if_singleton(survival_encoder(critic_in))
+                surv_prob = surv_logits.sigmoid()
+                is_multi = surv_prob.ndim > scores.ndim
+                pen = multi_survival_distance_penalty(
+                    surv_prob,
+                    head_weights = self.survival_head_weights,
+                    head_tolerances = self.survival_head_tolerances,
+                    eps = self.survival_eps,
+                    multi_head = is_multi
+                )
+                scores = scores - self.survival_penalty_weight * pen
 
             return scores
 

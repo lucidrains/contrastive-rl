@@ -1866,3 +1866,152 @@ def test_lorentz_critic_and_world_model_planner_h_bisect():
     mink_plan = planner_mink.plan(state[0], goal[0])
     assert mink_plan.actions.shape == (2,)
     assert torch.isfinite(mink_plan.score)
+
+
+# Multi-Head Safe-CRL
+
+@param('separate_heads', (False, True))
+def test_multi_head_survival_predictor_and_targets(separate_heads):
+    from contrastive_rl_pytorch import (
+        SurvivalPredictor,
+        TwinSurvivalPredictor,
+        calc_multi_survival_targets,
+        multi_survival_distance_penalty
+    )
+
+    batch, num_heads, dim_state, dim_action = 8, 4, 12, 2
+    discounts = (0.65, 0.65, 0.72, 0.20)
+    steps = torch.tensor([[1, 5, 2, 1]] * 4 + [[6, 6, 6, 6]] * 4)
+    failed = torch.tensor([[True, False, True, True]] * 4 + [[False, False, False, False]] * 4)
+
+    targets = calc_multi_survival_targets(steps, failed = failed, discounts = discounts, truncated = ~failed)
+    assert targets.survival_mass.shape == (batch, num_heads)
+    assert targets.survival_target.shape == (batch, num_heads)
+    assert targets.survival_weight.shape == (batch, num_heads)
+    assert targets.joint_survival_mass.shape == (batch,)
+    # immediate failure on head 0 & 3 -> 0 survival mass; 2-step failure on head 2 -> 1 - 0.72^1 = 0.28
+    assert torch.isclose(targets.survival_mass[0, 0], torch.tensor(0.), atol = 1e-6)
+    assert torch.isclose(targets.survival_mass[0, 2], torch.tensor(1. - 0.72), atol = 1e-6)
+    assert torch.isclose(targets.survival_mass[0, 3], torch.tensor(0.), atol = 1e-6)
+    assert torch.allclose(targets.joint_survival_mass, targets.survival_mass.prod(dim = -1))
+
+    # single SurvivalPredictor with num_heads = 4
+    pred = SurvivalPredictor(dim_state + dim_action, dim_hidden = 32, depth = 2, num_heads = num_heads)
+    sa = torch.randn(batch, dim_state + dim_action)
+    assert pred(sa).shape == (batch, num_heads)
+    assert pred.prob(sa).shape == (batch, num_heads)
+    assert pred.joint_prob(sa).shape == (batch,)
+    assert pred.min_head_prob(sa).shape == (batch,)
+
+    # TwinSurvivalPredictor with num_heads = 4 (shared vs separate heads)
+    twin = TwinSurvivalPredictor(
+        dim_state,
+        dim_action,
+        num_heads = num_heads,
+        dim_action_embed = 16,
+        dim_hidden = 32,
+        depth = 2,
+        separate_heads = separate_heads
+    )
+    s, a = torch.randn(batch, dim_state), torch.randn(batch, dim_action).clamp(-1., 1.)
+    p_min = twin.min_prob(s, a)
+    assert p_min.shape == (batch, num_heads)
+    assert (p_min >= 0.).all() and (p_min <= 1.).all()
+
+    pen = twin.penalty(s, a, head_weights = (2.0, 1.0, 3.0, 4.0), head_tolerances = (0.92, 0.96, None, None))
+    assert pen.shape == (batch,) and torch.isfinite(pen).all()
+
+    # hinged tolerance should zero out penalty when prob >= tolerance
+    hi_prob = torch.full((batch, num_heads), 0.99)
+    pen_hi = multi_survival_distance_penalty(hi_prob, head_weights = (1., 1., 1., 1.), head_tolerances = (0.90, 0.90, 0.90, 0.90))
+    assert torch.allclose(pen_hi, torch.zeros(batch), atol = 1e-5)
+
+    loss = twin.loss(s, a, targets)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert sum(p.grad.norm().item() for p in twin.parameters() if p.grad is not None) > 0.
+
+
+@param('model_based', (False, True))
+def test_latent_rollout_multi_head_survival_e2e(model_based):
+    from contrastive_rl_pytorch import (
+        LatentRolloutContrastiveRL,
+        MeanConcBetaActor,
+        calc_multi_survival_targets
+    )
+
+    batch, horizon, wm_horizon, num_heads = 8, 4, 3, 4
+    dim_state, dim_action, dim_hidden, dim_embed = 10, 2, 32, 16
+    discounts = (0.65, 0.65, 0.72, 0.20)
+
+    crl = LatentRolloutContrastiveRL(
+        dim_state = dim_state,
+        dim_action = dim_action,
+        model_based = model_based,
+        horizon = horizon,
+        dim_hidden = dim_hidden,
+        dim_embed = dim_embed,
+        depth = 3,
+        predict_survival = True,
+        num_survival_heads = num_heads,
+        survival_head_weights = (1.0, 0.5, 2.0, 3.0),
+        survival_head_tolerances = (0.92, 0.96, None, None)
+    )
+    actor = MeanConcBetaActor(crl.actor_input_dim, dim_action, dim_hidden = dim_hidden, depth = 2)
+
+    s, g = torch.randn(batch, dim_state), torch.randn(batch, dim_state)
+    a = torch.randn(batch, dim_action).clamp(-1., 1.)
+    seq_s = torch.randn(batch, wm_horizon + 1, dim_state)
+    seq_a = torch.randn(batch, wm_horizon, dim_action).clamp(-1., 1.)
+
+    failed_0 = torch.randint(0, 2, (batch, num_heads)).bool()
+    surv_0 = calc_multi_survival_targets(torch.randint(1, 12, (batch, num_heads)), failed = failed_0, discounts = discounts, state_level = model_based)
+    failed_seq = torch.randint(0, 2, (batch, wm_horizon, num_heads)).bool()
+    surv_seq = calc_multi_survival_targets(torch.randint(1, 12, (batch, wm_horizon, num_heads)), failed = failed_seq, discounts = discounts)
+
+    losses = crl.representation_loss(
+        s, g, seq_s, seq_a, g,
+        past_action = a,
+        survival_mass = surv_0.joint_survival_mass,
+        survival_target = surv_0.survival_target,
+        survival_weight = surv_0.survival_weight,
+        seq_survival_mass = surv_seq.joint_survival_mass,
+        seq_survival_target = surv_seq.survival_target,
+        seq_survival_weight = surv_seq.survival_weight
+    )
+    losses.total.backward()
+    assert torch.isfinite(losses.total) and torch.isfinite(losses.survival)
+    assert sum(p.grad.norm().item() for p in crl.survival_head.parameters() if p.grad is not None) > 0.
+
+    crl.zero_grad()
+    actor.zero_grad()
+    out = crl.actor_loss(actor, s, g)
+    out.loss.backward()
+    assert torch.isfinite(out.loss) and 0. <= out.survival_prob.item() <= 1.
+    assert sum(p.grad.norm().item() for p in actor.parameters() if p.grad is not None) > 0.
+    assert sum(p.grad.norm().item() for p in crl.survival_head.parameters() if p.grad is not None) == 0.
+
+
+def test_actor_trainer_multi_head_survival():
+    from contrastive_rl_pytorch import ActorTrainer, SurvivalPredictor
+
+    dim_state, dim_action, dim_embed, num_heads = 6, 2, 16, 4
+    encoder = nn.Sequential(nn.Linear(dim_state + dim_action, 32), nn.SiLU(), nn.Linear(32, dim_embed))
+    goal_encoder = nn.Sequential(nn.Linear(dim_state, 32), nn.SiLU(), nn.Linear(32, dim_embed))
+    actor = nn.Sequential(nn.Linear(dim_state * 2, 32), nn.SiLU(), nn.Linear(32, dim_action), nn.Tanh())
+    survival_encoder = SurvivalPredictor(dim_state + dim_action, dim_hidden = 24, depth = 2, num_heads = num_heads)
+
+    trainer = ActorTrainer(
+        actor,
+        encoder,
+        goal_encoder,
+        batch_size = 8,
+        cpu = True,
+        survival_encoder = survival_encoder,
+        survival_head_weights = (1., 0.5, 2., 3.),
+        survival_head_tolerances = (0.92, 0.96, None, None),
+        num_action_candidates = 8
+    )
+    trajs = torch.randn(16, 10, dim_state)
+    loss = trainer(trajs, 2, pbar = False)
+    assert torch.isfinite(torch.tensor(loss))

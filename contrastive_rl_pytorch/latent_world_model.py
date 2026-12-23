@@ -20,6 +20,7 @@ from contrastive_rl_pytorch.contrastive_rl import (
     hyperboloid_minkowski_inner
 )
 from contrastive_rl_pytorch.survival import (
+    multi_survival_distance_penalty,
     squeeze_last_if_singleton,
     survival_bce_loss,
     survival_distance_penalty
@@ -516,8 +517,11 @@ class LatentRolloutContrastiveRL(Module):
         median_grad_clip = False,
         median_grad_clip_mult = 10.,
         predict_survival = False,
+        num_survival_heads = 1,
         survival_loss_weight = 1.,
         survival_penalty_weight = 1.,
+        survival_head_weights = None,
+        survival_head_tolerances = None,
         survival_eps = 1e-6,
         survival_depth = 3,
         detach_survival_hidden = True
@@ -527,6 +531,7 @@ class LatentRolloutContrastiveRL(Module):
         assert distance_type in DISTANCE_TYPES, f'unknown distance_type {distance_type!r}'
         assert hyperbolic_curvature > 0. and hyperbolic_depth >= 0 and hyperbolic_temperature > 0.
         assert 0. <= bptt_grad_decay <= 1.
+        assert num_survival_heads >= 1
         assert survival_loss_weight >= 0. and survival_penalty_weight >= 0.
         assert survival_eps > 0. and survival_depth >= 1
 
@@ -556,8 +561,11 @@ class LatentRolloutContrastiveRL(Module):
         self.imag_latent_noise = imag_latent_noise
         self.median_grad_clip = median_grad_clip
         self.median_grad_clip_mult = median_grad_clip_mult
+        self.num_survival_heads = num_survival_heads
         self.survival_loss_weight = survival_loss_weight
         self.survival_penalty_weight = survival_penalty_weight
+        self.survival_head_weights = survival_head_weights
+        self.survival_head_tolerances = survival_head_tolerances
         self.survival_eps = survival_eps
         self.detach_survival_hidden = detach_survival_hidden
 
@@ -590,7 +598,7 @@ class LatentRolloutContrastiveRL(Module):
         self.survival_head = None
         if predict_survival:
             surv_in = dim_hidden if model_based else (dim_state + dim_action)
-            self.survival_head = NormedResidualMLP(surv_in, dim_hidden, 1, depth = survival_depth)
+            self.survival_head = NormedResidualMLP(surv_in, dim_hidden, num_survival_heads, depth = survival_depth)
 
     @property
     def actor_input_dim(self) -> int:
@@ -690,10 +698,11 @@ class LatentRolloutContrastiveRL(Module):
     def predict_survival_logits(self, state_or_hidden: Tensor, action: Tensor | None = None) -> Tensor:
         assert exists(self.survival_head), 'survival prediction requires predict_survival = True'
         if self.model_based:
-            return squeeze_last_if_singleton(self.survival_head(state_or_hidden))
-
-        assert exists(action), 'action is required to predict survival when model_based = False'
-        return squeeze_last_if_singleton(self.survival_head(cat((state_or_hidden, action), dim = -1)))
+            out = self.survival_head(state_or_hidden)
+        else:
+            assert exists(action), 'action is required to predict survival when model_based = False'
+            out = self.survival_head(cat((state_or_hidden, action), dim = -1))
+        return squeeze_last_if_singleton(out) if self.num_survival_heads == 1 else out
 
     def predict_survival(self, state_or_hidden: Tensor, action: Tensor | None = None) -> Tensor:
         return self.predict_survival_logits(state_or_hidden, action).sigmoid()
@@ -714,10 +723,13 @@ class LatentRolloutContrastiveRL(Module):
             return zero
 
         terms = []
+        hw = self.survival_head_weights if (self.num_survival_heads > 1 and exists(self.survival_head_weights)) else (
+            torch.ones(self.num_survival_heads, device = h_past.device, dtype = h_past.dtype) if self.num_survival_heads > 1 else None
+        )
 
         if exists(survival_target):
             h = h_past.detach() if self.detach_survival_hidden else h_past
-            terms.append(survival_bce_loss(self.predict_survival_logits(h), survival_target, weight = survival_weight))
+            terms.append(survival_bce_loss(self.predict_survival_logits(h), survival_target, weight = survival_weight, head_weights = hw))
 
         if exists(seq_survival_target):
             h_seq = pred_hiddens.detach() if self.detach_survival_hidden else pred_hiddens
@@ -726,9 +738,15 @@ class LatentRolloutContrastiveRL(Module):
 
             w = seq_survival_weight.to(logits.dtype) if exists(seq_survival_weight) else torch.ones_like(bce)
             if exists(valid_wm):
-                w = w * valid_wm.to(logits.dtype)
+                vw = valid_wm.to(logits.dtype)
+                if vw.ndim < w.ndim:
+                    vw = vw.unsqueeze(-1)
+                w = w * vw
 
             per_k = (bce * w).sum(dim = 0) / w.sum(dim = 0).clamp(min = 1.)
+            if self.num_survival_heads > 1:
+                hw_t = hw.to(device = per_k.device, dtype = per_k.dtype) if torch.is_tensor(hw) else per_k.new_tensor(hw)
+                per_k = (per_k * hw_t).sum(dim = -1) / hw_t.sum().clamp(min = 1e-8)
             terms.append((per_k * wm_weights).sum())
 
         return sum(terms) / len(terms) if terms else zero
@@ -743,7 +761,13 @@ class LatentRolloutContrastiveRL(Module):
             return dists, None, None
 
         prob = self.predict_survival(state_or_hidden, action)
-        penalty = survival_distance_penalty(prob, eps = self.survival_eps)
+        penalty = multi_survival_distance_penalty(
+            prob,
+            head_weights = self.survival_head_weights,
+            head_tolerances = self.survival_head_tolerances,
+            eps = self.survival_eps,
+            multi_head = self.num_survival_heads > 1
+        )
         return dists + self.survival_penalty_weight * penalty, prob.detach().mean(), penalty.detach().mean()
 
     def representation_loss(
@@ -780,7 +804,10 @@ class LatentRolloutContrastiveRL(Module):
 
             if exists(self.survival_head) and exists(survival_target):
                 surv_logits = self.predict_survival_logits(past_state, past_action)
-                surv_loss = survival_bce_loss(surv_logits, survival_target, weight = survival_weight)
+                hw = self.survival_head_weights if (self.num_survival_heads > 1 and exists(self.survival_head_weights)) else (
+                    torch.ones(self.num_survival_heads, device = surv_logits.device, dtype = surv_logits.dtype) if self.num_survival_heads > 1 else None
+                )
+                surv_loss = survival_bce_loss(surv_logits, survival_target, weight = survival_weight, head_weights = hw)
 
             total = crl_loss + self.survival_loss_weight * surv_loss
             return ReprLosses(total, crl_loss.detach(), zero, zero, surv_loss.detach())

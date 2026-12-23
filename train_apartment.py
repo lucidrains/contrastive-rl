@@ -92,6 +92,14 @@ from contrastive_rl_pytorch import (
 )
 from contrastive_rl_pytorch.contrastive_rl import sample_action_candidates
 from contrastive_rl_pytorch.latent_world_model import NormedResidualMLP, calc_step_weights, decay_grad
+from apartment_inhabitants import (
+    ApartmentInhabitants,
+    DIM_DYN_OBS,
+    InhabitantSafetyInfo,
+    add_inhabitants_xml,
+    is_still_action,
+    resolve_inhabitant_ids,
+)
 from apartment_robots import (
     DEFAULT_ROBOT,
     DEFAULT_WORLD,
@@ -1227,7 +1235,13 @@ def set_geom_bounds(model: mujoco.MjModel, gid: int, size, rbound: float, aabb):
     if bid > 0 and model.body_bvhnum[bid] == 1 and int(model.body_bvhadr[bid]) >= 0:
         model.bvh_aabb[int(model.body_bvhadr[bid])] = [0., 0., 0., *aabb]
 
-def build_apartment_model(robot: RobotSpec = DEFAULT_ROBOT, *, world: WorldConfig | None = None) -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarray]:
+def build_apartment_model(
+    robot: RobotSpec = DEFAULT_ROBOT,
+    *,
+    world: WorldConfig | None = None,
+    include_inhabitants: bool = False,
+    surround_cams: bool = False,
+) -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarray]:
     add, world = ET.SubElement, default(world, robot.world)
     s = world.scale
     xml_p, meshdir, scene_xml = robot.resolve_assets()
@@ -1282,6 +1296,15 @@ def build_apartment_model(robot: RobotSpec = DEFAULT_ROBOT, *, world: WorldConfi
     for cam_name, dy in (('stereo_left', 0.5 * t.stereo_baseline), ('stereo_right', -0.5 * t.stereo_baseline)):
         add(rig, 'camera', name = cam_name, pos = f'{t.cam_fwd_offset:.4f} {dy:.4f} 0', xyaxes = xyaxes, fovy = f'{t.cam_fovy:.1f}')
 
+    if surround_cams:
+        off = 0.04 * s
+        for cname, th in (('cam_front', 0.), ('cam_right', -0.5 * math.pi), ('cam_back', math.pi), ('cam_left', 0.5 * math.pi)):
+            ct, st = math.cos(th), math.sin(th)
+            xy_c = f'{st:.6f} {-ct:.6f} 0 {ct * math.sin(pitch):.6f} {st * math.sin(pitch):.6f} {math.cos(pitch):.6f}'
+            add(rig, 'camera', name = cname, pos = f'{ct * off:.4f} {st * off:.4f} 0', xyaxes = xy_c, fovy = f'{t.cam_fovy:.1f}')
+
+    inhab_names = add_inhabitants_xml(wb, world) if include_inhabitants else None
+
     with tempfile.NamedTemporaryFile(mode = 'w', suffix = '.xml', delete = True) as f:
         f.write(ET.tostring(root, encoding = 'unicode'))
         f.flush()
@@ -1298,10 +1321,24 @@ def build_apartment_model(robot: RobotSpec = DEFAULT_ROBOT, *, world: WorldConfi
     stereo_bid = id_of(mujoco.mjtObj.mjOBJ_BODY, 'stereo_rig')
     obs_gids = {g for k in COLLIDE_KEYS for g in pool_ids[k]} | set(ow_gate_ids)
     non_robot = {0, stereo_bid} | {int(model.geom_bodyid[g]) for g in obs_gids}
+    if exists(inhab_names):
+        inhab_ids = resolve_inhabitant_ids(model, inhab_names)
+        pool_ids.update(inhab_ids)
+        non_robot |= set(inhab_ids['inhab_bids']) | {inhab_ids['vicinity_ring_bid']}
+    else:
+        pool_ids['inhab_col_set'] = set()
     robot_bodies = {b for b in range(1, model.nbody) if b not in non_robot}
+    if exists(inhab_names):
+        # Enable collision bit 1 on robot's active colliding geoms so robot collides with both static/clutter (bit 0) and inhabitants (bit 1),
+        # while mocap inhabitants (bit 1 only) never explode freejoint clutter boxes (bit 0 only).
+        for gid in range(model.ngeom):
+            if int(model.geom_bodyid[gid]) in robot_bodies and (model.geom_contype[gid] != 0 or model.geom_conaffinity[gid] != 0):
+                model.geom_contype[gid] |= 2
+                model.geom_conaffinity[gid] |= 2
     pool_ids.update(
         stereo_rig_mid = int(model.body_mocapid[stereo_bid]),
         stereo_cams = (id_of(mujoco.mjtObj.mjOBJ_CAMERA, 'stereo_left'), id_of(mujoco.mjtObj.mjOBJ_CAMERA, 'stereo_right')),
+        surround_cam_names = ('cam_front', 'cam_right', 'cam_back', 'cam_left') if surround_cams else (),
         goal_marker = id_of(mujoco.mjtObj.mjOBJ_GEOM, 'goal_marker'),
         loc_marker = id_of(mujoco.mjtObj.mjOBJ_GEOM, 'loc_marker'),
         obs_gids = obs_gids,
@@ -1316,15 +1353,19 @@ class ApartmentEnv:
         self, walker: LearnedCommandWalker, layout_seed: int = 10_000, layout_path: str | None = None, horizon: int = 110, seed: int = 0,
         *, robot: RobotSpec | str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8, render_stereo: bool = True,
         aliased_maze: bool = False, office: bool = False, one_way_doors: bool = False, vision_size: int = VISION_H, world: WorldConfig | None = None,
+        inhabitants: bool = False, surround_cams: bool = False, encounter_bias: float = 0.45,
     ):
         self.robot = get_robot(robot) if exists(robot) else getattr(walker, 'robot', DEFAULT_ROBOT)
         self.office, self.one_way_doors = bool(office), bool(one_way_doors)
+        self.use_inhabitants, self.surround_cams = bool(inhabitants), bool(surround_cams)
         self.world = default(world, self.robot.world.with_extent(OFFICE_HALF_W, OFFICE_HALF_H) if self.office else self.robot.world)
         self.walker, self.layout_seed, self.layout_path, self.horizon = walker, layout_seed, layout_path, horizon
         self.block_doorways, self.door_block_prob, self.render_stereo, self.aliased_maze, self.vision_size = block_doorways, door_block_prob, render_stereo, aliased_maze, int(vision_size)
         self.rng = np.random.default_rng(seed)
 
-        self.model, self.pool_ids, self.home_qpos, self.home_ctrl = build_apartment_model(self.robot, world = self.world)
+        self.model, self.pool_ids, self.home_qpos, self.home_ctrl = build_apartment_model(
+            self.robot, world = self.world, include_inhabitants = self.use_inhabitants, surround_cams = self.surround_cams,
+        )
         self.trunk_bid = int(self.pool_ids['trunk_bid'])
         self.action_scale = self.robot.action_scale_np
         self.data, self.vel_buf = mujoco.MjData(self.model), np.zeros(6, np.float64)
@@ -1343,6 +1384,17 @@ class ApartmentEnv:
         self._one_way_gates: list[_OneWayGate] = []
         self._gate_open: list[bool] = []
         self.last_hit_gate: bool = False
+        self.last_hit_static: bool = False
+        self.last_hit_dyn: bool = False
+        self._cur_goal: np.ndarray | None = None
+        self.inhabitants: ApartmentInhabitants | None = (
+            ApartmentInhabitants(
+                self.model, self.data, self.pool_ids, self.world, self.rng,
+                trunk_bid = self.trunk_bid, cam_height = self.robot.tuning.cam_height, encounter_bias = encounter_bias,
+            )
+            if self.use_inhabitants else None
+        )
+        self.last_safety: InhabitantSafetyInfo | None = None
         self.seen_blocked, self.step_count, self.kin = np.zeros(0, np.float32), 0, {}
 
     def close(self):
@@ -1491,19 +1543,27 @@ class ApartmentEnv:
         origin = np.array([k['x'], k['y'], self.robot.tuning.lidar_z], np.float64)
         dirs = np.stack((k['cy'] * RAY_COS - k['sy'] * RAY_SIN, k['sy'] * RAY_COS + k['cy'] * RAY_SIN, np.zeros_like(RAY_COS)), -1).ravel()
         args = (self.model, self.data, origin, dirs, RAY_GROUPS, 1, self.trunk_bid, self._ray_gid, self._ray_dist)
+        vis_gids = self.pool_ids.get('inhab_vis_gids') if self.use_inhabitants else None
+        if exists(vis_gids):
+            self.model.geom_group[vis_gids] = 2
         try:
-            mujoco.mj_multiRay(*args, *((None,) if self._multiray_has_normal else ()), N_RAYS, w.lidar_max_range)
-        except TypeError:
-            self._multiray_has_normal = False
-            mujoco.mj_multiRay(*args, N_RAYS, w.lidar_max_range)
+            try:
+                mujoco.mj_multiRay(*args, *((None,) if self._multiray_has_normal else ()), N_RAYS, w.lidar_max_range)
+            except TypeError:
+                self._multiray_has_normal = False
+                mujoco.mj_multiRay(*args, N_RAYS, w.lidar_max_range)
+        finally:
+            if exists(vis_gids):
+                self.model.geom_group[vis_gids] = 0
         dist = np.where(self._ray_dist >= 0., self._ray_dist, w.lidar_max_range)
         return np.clip((dist - w.robot_radius) / (w.lidar_max_range - w.robot_radius), 0., 1.).astype(np.float32)
 
     def _render_stereo(self) -> np.ndarray:
         mujoco.mj_camlight(self.model, self.data)
         bind_gl_ctx(self._stereo_renderer)
+        cams = self.pool_ids['surround_cam_names'] if self.surround_cams else ('stereo_left', 'stereo_right')
         views = []
-        for cam in ('stereo_left', 'stereo_right'):
+        for cam in cams:
             self._stereo_renderer.update_scene(self.data, camera = cam, scene_option = self._stereo_opt)
             views.append(self._stereo_renderer.render().transpose(2, 0, 1))
         return np.stack(views).astype(np.uint8, copy = True)
@@ -1596,7 +1656,10 @@ class ApartmentEnv:
             gr = cand[int(r.integers(0, len(cand)))]
         return sr, self.sample_point_in_room(sr, r), gr, self.sample_point_in_room(gr, r)
 
-    def reset(self, clutter_seed: int | None = None, start_xy = None, start_yaw: float | None = None, *, forced_block_door: int | None = None):
+    def reset(
+        self, clutter_seed: int | None = None, start_xy = None, start_yaw: float | None = None,
+        *, forced_block_door: int | None = None, goal_xy = None, scenario: str | None = None,
+    ):
         self.load_layout(clutter_seed = default(clutter_seed, lambda: int(self.rng.integers(0, 2_000_000))), forced_block_door = forced_block_door)
         if not exists(start_xy) and self.block_doorways and self.layout.blocked_doors and self.rng.random() < 0.35:
             drooms = self.layout.doors[self.layout.blocked_doors[0]].rooms
@@ -1604,66 +1667,102 @@ class ApartmentEnv:
             _, sample_start, _, goal = self.sample_cross_room_pair(self.rng, start_room = sr, goal_room = gr)
         else:
             _, sample_start, _, goal = self.sample_cross_room_pair(self.rng, prefer_adj = 0.15)
+        if exists(goal_xy):
+            goal = np.asarray(goal_xy, np.float32).copy()
 
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[:len(self.home_qpos)], self.data.qpos[len(self.home_qpos):] = self.home_qpos, self._clutter_qpos
         start_pos = default(start_xy, sample_start)
+        yaw_val = float(default(start_yaw, lambda: float(self.rng.uniform(-math.pi, math.pi))))
         self.data.qpos[:2] = start_pos
-        self.data.qpos[3:7] = yaw_quat(float(default(start_yaw, lambda: float(self.rng.uniform(-math.pi, math.pi)))))
+        self.data.qpos[3:7] = yaw_quat(yaw_val)
         self.data.qvel[:], self.data.ctrl[:], self.step_count = 0., self.home_ctrl, 0
         self.seen_blocked.fill(0.)
-        self.last_hit_gate = False
+        self.last_hit_gate = self.last_hit_static = self.last_hit_dyn = False
+        self._cur_goal = goal.copy()
         self._update_one_way_gates(float(start_pos[0]), float(start_pos[1]), force_init = True)
+        if exists(self.inhabitants):
+            self.inhabitants.reset(self.layout, np.asarray(start_pos, np.float32), yaw_val, goal, scenario = scenario)
         mujoco.mj_forward(self.model, self.data)
         self.walker.reset()
         self.kin = trunk_kinematics(self.model, self.data, self.home_qpos, self.vel_buf, robot = self.robot, trunk_body = self.trunk_bid)
+        if exists(self.inhabitants):
+            self.last_safety = self.inhabitants.observe_and_safety(self.kin)
         return (*self._observe(), goal)
 
-    def _contact_info(self) -> tuple[bool, bool]:
+    def _contact_info(self) -> tuple[bool, bool, bool]:
         obs_gids = self.pool_ids['obs_gids']
         gate_gids = self.pool_ids['one_way_gate_gids']
+        dyn_gids = self.pool_ids['inhab_col_set']
         robot_bodies = self.pool_ids['robot_bodies']
         bid = self.model.geom_bodyid
-        hit_any = hit_gate = False
+        hit_static = hit_gate = hit_dyn = False
 
         for c in self.data.contact[:self.data.ncon]:
             for g_obs, g_rob in ((int(c.geom1), int(c.geom2)), (int(c.geom2), int(c.geom1))):
-                if g_obs in obs_gids and int(bid[g_rob]) in robot_bodies:
-                    hit_any = True
-                    hit_gate = hit_gate or (g_obs in gate_gids)
+                if int(bid[g_rob]) in robot_bodies:
+                    if g_obs in obs_gids:
+                        hit_static = True
+                        hit_gate = hit_gate or (g_obs in gate_gids)
+                    elif g_obs in dyn_gids:
+                        hit_dyn = True
 
-        return hit_any, hit_gate
+        return hit_static, hit_gate, hit_dyn
 
     def _has_contact(self) -> bool:
-        return self._contact_info()[0]
+        c_st, _, c_dyn = self._contact_info()
+        return c_st or c_dyn
 
-    def step(self, action_2d: np.ndarray, renderer = None, camera = None, frames = None, pip_stereo = None, render_stride: int = 5, fail_on_collision: bool = True):
+    def step(
+        self, action_2d: np.ndarray, renderer = None, camera = None, frames = None, pip_stereo = None,
+        render_stride: int = 5, fail_on_collision: bool = True, frame_hook = None,
+    ):
         r, t = self.robot, self.robot.tuning
         cmd = np.array([np.clip(0.5 * (float(action_2d[0]) + 1.) * t.vx_max, 0., t.vx_max), np.clip(float(action_2d[1]) * t.w_max, -t.w_max, t.w_max)], np.float32)
-        fell, hit_obs, hit_gate, post_hit = False, False, False, 0
+        still_cmd = is_still_action(action_2d)
+        pre_safety = self.last_safety if exists(self.inhabitants) else None
+        low_dt = r.n_substeps * r.physics_dt
+        fell, hit_static, hit_dyn, hit_gate, post_hit = False, False, False, False, 0
+
         for sub in range(r.low_steps_per_high):
+            if exists(self.inhabitants):
+                r_xy = np.array([self.kin['x'], self.kin['y']], np.float32)
+                r_vel = np.array([self.kin['lin_b'][0] * self.kin['cy'] - self.kin['lin_b'][1] * self.kin['sy'], self.kin['lin_b'][0] * self.kin['sy'] + self.kin['lin_b'][1] * self.kin['cy']], np.float32)
+                self.inhabitants.step(low_dt, r_xy, r_vel, robot_still = still_cmd, robot_goal = self._cur_goal)
             self.data.ctrl[:] = self.home_ctrl + self.action_scale * self.walker.step(self.kin['proprio'], cmd).astype(np.float64)
             for _ in range(r.n_substeps):
                 mujoco.mj_step(self.model, self.data)
-                c_any, c_gate = self._contact_info()
-                hit_obs = hit_obs or c_any
+                c_st, c_gate, c_dyn = self._contact_info()
+                hit_static = hit_static or c_st
                 hit_gate = hit_gate or c_gate
+                hit_dyn = hit_dyn or c_dyn
             if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
                 fell = True
                 break
             self.kin = trunk_kinematics(self.model, self.data, self.home_qpos, self.vel_buf, robot = r, trunk_body = self.trunk_bid)
             if self._update_one_way_gates(self.kin['x'], self.kin['y']):
                 mujoco.mj_kinematics(self.model, self.data)
+            hit_obs = hit_static or hit_dyn
             if exists(renderer) and exists(frames) and divisible_by(sub, render_stride):
+                if exists(self.inhabitants):
+                    in_vic_now = bool(pre_safety.in_vicinity) if exists(pre_safety) else False
+                    self.inhabitants.update_ring(np.array([self.kin['x'], self.kin['y']], np.float32), in_vic_now, True)
+                    mujoco.mj_kinematics(self.model, self.data)
                 bind_gl_ctx(renderer)
                 renderer.update_scene(self.data, camera = camera, scene_option = self._view_opt)
                 fr = renderer.render().copy()
-                if exists(pip_stereo):
+                if exists(self.inhabitants):
+                    self.inhabitants.update_ring(np.array([self.kin['x'], self.kin['y']], np.float32), False, False)
+                if exists(frame_hook):
+                    fr = frame_hook(fr, sub)
+                elif exists(pip_stereo):
                     h_p = int(pip_stereo.shape[-1])
                     sc = max(1, 72 // h_p)
                     sz = h_p * sc
-                    fr[10:14 + sz, 10:16 + 2 * sz] = 24
-                    for v, x0 in enumerate((12, 14 + sz)):
+                    n_v = int(pip_stereo.shape[0])
+                    fr[10:14 + sz, 10:12 + n_v * (sz + 2)] = 24
+                    for v in range(n_v):
+                        x0 = 12 + v * (sz + 2)
                         fr[12:12 + sz, x0:x0 + sz] = np.repeat(np.repeat(pip_stereo[v].transpose(1, 2, 0), sc, 0), sc, 1)
                 frames.append(fr)
             if self.kin['upright'] < t.min_upright or self.kin['trunk_h'] < t.min_trunk_h:
@@ -1674,8 +1773,19 @@ class ApartmentEnv:
                 if not exists(frames) or post_hit >= 12:
                     break
 
+        hit_obs = hit_static or hit_dyn
         self.last_hit_gate = hit_gate
+        self.last_hit_static = hit_static
+        self.last_hit_dyn = hit_dyn
         self.step_count += 1
+        if exists(self.inhabitants):
+            # Evaluate causal safety flags for (s_t, a_t) from pre_safety + actual dynamic contact,
+            # then compute fresh post-step dyn_obs for s_{t+1}.
+            post_safety = self.inhabitants.observe_and_safety(self.kin)
+            vx_norm = 0.5 * (float(action_2d[0]) + 1.0)
+            hit_yield = bool(exists(pre_safety) and pre_safety.in_vicinity and (not still_cmd))
+            hit_dyn_dir = bool(hit_dyn or (exists(pre_safety) and pre_safety.dir_hazard and vx_norm > 0.12))
+            self.last_safety = post_safety._replace(hit_yield = hit_yield, hit_dyn_dir = hit_dyn_dir)
         trunc = (self.step_count >= self.horizon) and not (fell or (hit_obs and fail_on_collision))
         return (*self._observe(), fell, trunc, hit_obs)
 
@@ -4627,7 +4737,7 @@ def main(
     distance_type: str = 'hyperbolic', hyperbolic_curvature: float = 0.5, hyperbolic_depth: int = 0, wm_horizon: int = 4,
     phase2_iters: int = 80, stage2a_iters: int = 70, stage2b_iters: int = 85, strict_col_start: int = 30, eval_every: int = 20,
     layout_seed: int = 10_000, layout_path: str | None = None, block_doorways: bool = False, door_block_prob: float = 0.8,
-    one_way_doors: bool = False, office: bool | None = None,
+    one_way_doors: bool = False, office: bool | None = None, inhabitants: bool = False,
     vision_only: bool = False, pixel_only: bool = False, use_localizer: bool = False, aliased_maze: bool = False, localizer_iters: int = 1600, localizer_ckpt: str | None = None, localizer_only: bool = False,
     phase1_ckpt: str | None = None, auto_train_walker: bool = True, walker_iters: int = 220,
     teacher_ckpt: str | None = None, crl_ckpt: str | None = None, resume_actor: str | None = None, teacher_mode: str = 'geodesic', eval_ckpt: str | None = None,
@@ -4640,6 +4750,13 @@ def main(
     layout_path, phase1_ckpt, teacher_ckpt, crl_ckpt, resume_actor, localizer_ckpt, eval_ckpt, device = (
         layout_path or None, phase1_ckpt or None, teacher_ckpt or None, crl_ckpt or None, resume_actor or None, localizer_ckpt or None, eval_ckpt or None, device or None,
     )
+    if inhabitants:
+        from train_inhabitants_apartment import train_inhabitants
+        return train_inhabitants(
+            robot = robot, layout_seed = layout_seed, stage2a_iters = stage2a_iters, stage2b_iters = stage2b_iters,
+            phase1_ckpt = phase1_ckpt, teacher_ckpt = teacher_ckpt, eval_ckpt = eval_ckpt,
+            video_dir = video_dir, render_video = render_video, seed = seed, device = device,
+        )
     use_office = bool(office) if exists(office) else bool(one_way_doors and not exists(layout_path) and not aliased_maze)
     spec = get_robot(robot)
     # Localizer is disabled by default: --vision_only runs pure-pixel navigation unless --use_localizer is explicitly enabled

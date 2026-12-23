@@ -179,6 +179,23 @@ actor_trainer = ActorTrainer(actor, encoder, goal_encoder, survival_encoder = su
 
 # or with LatentRolloutContrastiveRL (model_based = True or False)
 crl = LatentRolloutContrastiveRL(dim_state = 8, dim_action = 2, predict_survival = True)
+
+# factorized multi-head Safe-CRL (distinct one-bit hazard channels with per-head discounts & tolerances)
+from contrastive_rl_pytorch import (
+    TwinSurvivalPredictor,
+    calc_multi_survival_targets,
+    multi_survival_distance_penalty
+)
+
+surv_critic = TwinSurvivalPredictor(dim_state = 8, dim_action = 2, num_heads = 4, separate_heads = True)
+crl_multi = LatentRolloutContrastiveRL(
+    dim_state = 8,
+    dim_action = 2,
+    predict_survival = True,
+    num_survival_heads = 4,
+    survival_head_weights = (3.5, 1.5, 4.5, 7.5),
+    survival_head_tolerances = (0.90, 0.95, 0.94, 0.96)
+)
 ```
 
 `train_lunar_continuous.py` and `train_lunar.py` expose `--predict_survival` and `--mass_weighted_infonce`.
@@ -211,6 +228,14 @@ Stereo `VisionSimba` policy navigating a cluttered 6-room apartment with rigid-b
 
 <a href="./assets/microduck_apartment.mp4"><img src="./assets/microduck_apartment.webp" width="720px"></img></a>
 
+With `--inhabitants`, animated moving NPC inhabitants — a toy dog, toy cat, miniature human, and toy toddler — roam the 6-room apartment alongside MicroDuck. A factorized 4-head Safe-CRL critic (`static_col`, `fall`, `dynamic_dir_col`, and `vicinity_yield`, with FiLM state-action gating in `TwinSurvivalPredictor`) learns from one-bit hazard signals to stay still whenever any NPC enters unobstructed vicinity and never collide along the motion direction (**`0.0%`** dynamic collisions across 24 roaming routes and 8 dedicated Dog/Cat/Human/Toddler scenarios, **`99.8%`** roaming / **`98.0%`** scenario vicinity-yield accuracy, `1.16 cm` idle sway in vicinity vs `3.46 cm` cruising when clear):
+
+<a href="./assets/microduck_apartment_inhabitants.mp4"><img src="./assets/microduck_apartment_inhabitants.webp" width="720px"></img></a>
+
+Learned 4-head Safe-CRL action-space survival landscape (top: dog inside unobstructed vicinity carving a stay-still island at `(-1, 0)`; bottom: open path):
+
+<img src="./assets/microduck_inhabitants_safe_crl_landscape.png" width="640px"></img>
+
 ```shell
 $ uv run train_microduck_apartment.py
 
@@ -219,6 +244,9 @@ $ uv run train_microduck_apartment.py --block_doorways
 
 # pure-pixel recurrent navigation (32x32 stereo + GRU + IMU, no localizer)
 $ uv run train_microduck_apartment.py --vision_only
+
+# moving NPC inhabitants (dog, cat, human, toddler) with 4-head Safe-CRL
+$ uv run train_microduck_apartment.py --inhabitants
 ```
 
 ### asimov-1 humanoid apartment navigation
