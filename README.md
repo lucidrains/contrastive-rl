@@ -265,6 +265,18 @@ Learned hyperbolic geodesic distance map across the 5-room apartment (`c = 0.5`)
 
 <img src="./assets/asimov_geodesic_distance_map.png" width="560px"></img>
 
+With `--inhabitants`, real-scale animated moving inhabitants — a dog (`0.44 m`), cat (`0.38 m`), adult human (`1.54 m`), and toddler (`0.84 m`) — roam the 5-room SceneSmith apartment alongside Asimov-1. A factorized 4-head Safe-CRL critic (`static_col`, `fall`, `dynamic_dir_col`, `vicinity_yield`) hardened with an `8.5 cm` static safety halo (`85.0%` roaming / `100.0%` encounter-scenario reach, `0.0%` static & dynamic collisions) is distilled with a training-only 36-ray radial wall-clearance barrier into a pure-RGB C4-equivariant 4-camera 360° surround-vision student (zero LiDAR, zero depth, zero NPC coordinates at eval): **`5.0%`** roaming (`1/20`) / **`0.0%`** encounter-scenario (`0/8`) static collisions (**`3.6%`** overall across 28 routes), **`0.0%`** dynamic collisions, **`0.0%`** falls, **`98.7%`** roaming / **`98.9%`** scenario vicinity-yield accuracy (`0.56 cm` idle sway in vicinity vs `5.48 cm` cruising when clear — `9.8x` stillness separation), **`65.0%`** roaming / **`75.0%`** scenario reach (`0.90–1.00` SPL on reached trajectories; remaining misses are zero-collision timeouts), dropping to **`0.0%`** reach / **`0.0%`** yield / **`100.0%`** collision when the 4 cameras are zeroed:
+
+<a href="./assets/asimov_apartment_inhabitants.mp4"><img src="./assets/asimov_apartment_inhabitants.webp" width="720px"></img></a>
+
+Converged pure-RGB 360°-vision trajectories across Dog, Cat, Human, Toddler encounters and multi-room roaming routes (orange rings mark `STAND` yields inside the `0.50 m` vicinity):
+
+<img src="./assets/asimov_inhabitants_trajectories.png" width="720px"></img>
+
+Learned 4-head Safe-CRL action-space survival landscape across omnidirectional `(a_vx, a_vy)` commands (top: dog in `0.30 m` vicinity carving a sharp `STAND` island at `(0, 0)`; middle: human ahead at `0.72 m` blocking forward walk while keeping lateral strafing green; bottom: clear path):
+
+<img src="./assets/asimov_inhabitants_safe_crl_landscape.png" width="640px"></img>
+
 ```shell
 # train unified adversarially-hardened omnidirectional locomotion policy
 $ uv run train_asimov_skills.py train --skill omni
@@ -275,6 +287,9 @@ $ uv run train_asimov_apartment.py train
 
 # evaluate live in-apartment adversarial push stress
 $ uv run train_asimov_apartment.py eval_push_stress
+
+# moving NPC inhabitants (dog, cat, human, toddler) with 4-head Safe-CRL + 360-cam C4 yield gate
+$ uv run train_asimov_apartment.py --inhabitants
 ```
 
 ### real2sim2real via phone-slam

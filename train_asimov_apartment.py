@@ -1585,9 +1585,21 @@ def train(
     resume_2a: str | None = None,
     resume_2b: str | None = None,
     skip_2a_video: bool = False,
+    inhabitants: bool = False,
     seed: int = 42,
     device: str | None = None,
 ):
+    if inhabitants:
+        from train_asimov_inhabitants import train_asimov_inhabitants
+        return train_asimov_inhabitants(
+            skills_dir = skills_dir,
+            out_dir = out_dir if out_dir != './videos/asimov_apartment' else './videos/asimov_apartment_inhabitants',
+            stage2a_iters = phase2_iters if phase2_iters != 95 else 65,
+            stage2b_iters = vision_iters if vision_iters != 65 else 60,
+            num_envs = min(num_envs, 8),
+            seed = seed,
+            device = device,
+        )
     dev = select_device(device)
     torch.manual_seed(seed)
     np.random.seed(seed)

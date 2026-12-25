@@ -656,6 +656,8 @@ def build_asimov_apartment_model(
     layout: RealisticApartmentLayout | None = None,
     *,
     include_visual: bool = True,
+    include_inhabitants: bool = False,
+    surround_cams: bool = False,
     offwidth: int = 1280,
     offheight: int = 720,
 ) -> tuple[mujoco.MjModel, dict, np.ndarray, np.ndarray, RealisticApartmentLayout]:
@@ -832,6 +834,26 @@ def build_asimov_apartment_model(
             fovy = '105.0',
         )
 
+    # Optional 360-degree 4-camera surround rig (front/right/back/left, 104 deg fovy, -26 deg pitch at z=0.92m)
+    # Zero horizontal blind spots (14 deg corner overlap) and full floor coverage down to ~0.32m from pelvis center
+    if surround_cams:
+        s_off = 0.12
+        s_dz = 0.92 - ASIMOV_CAM_HEIGHT
+        for cam_name, yaw_deg in (('cam_front', 0.0), ('cam_right', -90.0), ('cam_back', 180.0), ('cam_left', 90.0)):
+            rad = math.radians(yaw_deg)
+            ET.SubElement(
+                rig, 'camera',
+                name = cam_name,
+                pos = f'{s_off * math.cos(rad):.4f} {s_off * math.sin(rad):.4f} {s_dz:.4f}',
+                xyaxes = _cam_xyaxes(yaw_deg, 26.0),
+                fovy = '104.0',
+            )
+
+    inhab_names = None
+    if include_inhabitants:
+        from asimov_inhabitants import add_asimov_inhabitants_xml
+        inhab_names = add_asimov_inhabitants_xml(awb)
+
     with tempfile.NamedTemporaryFile(mode = 'w', suffix = '.xml', delete = True) as f:
         f.write(ET.tostring(aroot, encoding = 'unicode'))
         f.flush()
@@ -873,9 +895,14 @@ def build_asimov_apartment_model(
         joint_hi = model.jnt_range[1:1 + ASIMOV_NUM_JOINTS, 1].copy(),
         stereo_rig_mid = int(model.body_mocapid[stereo_bid]),
         stereo_cams = (id_of(mujoco.mjtObj.mjOBJ_CAMERA, 'stereo_left'), id_of(mujoco.mjtObj.mjOBJ_CAMERA, 'stereo_right')),
+        surround_cam_names = ('cam_front', 'cam_right', 'cam_back', 'cam_left') if surround_cams else (),
         goal_marker = id_of(mujoco.mjtObj.mjOBJ_GEOM, 'goal_marker'),
         goal_beacon = id_of(mujoco.mjtObj.mjOBJ_GEOM, 'goal_beacon'),
+        inhab_col_set = set(),
     )
+    if exists(inhab_names):
+        from asimov_inhabitants import resolve_asimov_inhabitant_ids
+        handles.update(resolve_asimov_inhabitant_ids(model, inhab_names))
     return model, handles, home_qpos, home_ctrl, lay
 
 if __name__ == '__main__':
