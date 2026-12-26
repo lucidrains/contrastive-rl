@@ -335,6 +335,21 @@ $ uv run train_asimov_multistory.py train_local_skill
 $ uv run train_asimov_multistory.py train_hier_crl
 ```
 
+### asimov-1 4-building campus navigation
+
+25-DOF Asimov-1 navigating a 4-building, 3-story campus connected by `2.4 m` paved roads and courtyard walls (`up to 96.5 m` routes, strict fail-on-first-collision). Off-road terrain is a rough, low-friction heightfield where stepping off pavement physically trips the humanoid (no barriers, no road mask). Reuses the ramp and local skills with a symmetric hyperbolic CRL critic (`K = 12, H^8_{0.5}`) + 1-step ceiling and empirical fall-rate edge cost: **`17/20` (`85.0%`, `8/8` diagonal 2F↔3F, `100%` on-road, `0%` col, `0.762` SPL, `ρ = 0.986`)**.
+
+<a href="./assets/asimov_campus.mp4"><img src="./assets/asimov_campus.webp" width="720px"></img></a>
+
+<img src="./assets/asimov_campus_geodesic_distance_map.png" width="640px"></img>
+
+<img src="./assets/asimov_campus_trajectories.png" width="640px"></img>
+
+```shell
+$ uv run train_asimov_campus.py verify_campus
+$ uv run train_asimov_campus.py train_campus_crl
+```
+
 ### real2sim2real via phone-slam
 
 For controllable navigation of a robot in your apartment/home: simulated handheld phone walkthrough (`48x64` RGB + IMU) -> streaming `TTTWrapper(SemanticVGGT)` ([VGGT](https://arxiv.org/abs/2503.11651) + [end-to-end TTT](https://arxiv.org/abs/2512.23675) via `vit-pytorch`) + `BEVLayoutNet` -> vectorized `slam_layout.json` -> pure-pixel `32x32` stereo `VisionSimba + GRU` policy trained strictly inside the scanned layout under `sim2real_dr` (no localizer, pose, or LiDAR) -> zero-shot transfer back to the unseen ground-truth apartment with unseen clutter.
