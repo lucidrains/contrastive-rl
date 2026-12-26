@@ -2015,3 +2015,190 @@ def test_actor_trainer_multi_head_survival():
     trajs = torch.randn(16, 10, dim_state)
     loss = trainer(trajs, 2, pbar = False)
     assert torch.isfinite(torch.tensor(loss))
+
+
+@param('infonce_pos_weight', (0., 0.1, 1.))
+@param('multi_temps', (None, (2.0, 10.0)))
+def test_step_ceiling_aux_loss(infonce_pos_weight, multi_temps):
+    from contrastive_rl_pytorch import (
+        ContrastiveLearning,
+        SigmoidContrastiveLearning,
+        multi_temp_infonce_loss,
+        step_ceiling_loss
+    )
+
+    # zero below ceiling, positive with grad above
+
+    assert torch.isclose(step_ceiling_loss(torch.tensor([0.1, 0.5, 1.0]), step_cost = 1.0), torch.tensor(0.), atol = 1e-7)
+
+    d_over = torch.tensor([0.5, 1.4], requires_grad = True)
+    l_ceil = step_ceiling_loss(d_over, step_cost = torch.tensor([0.5, 1.0]), quad_weight = 100., lin_weight = 5.)
+    l_ceil.backward()
+    assert l_ceil.item() > 0. and d_over.grad[0].item() == 0. and d_over.grad[1].item() > 0.
+
+    # multi-temp InfoNCE primitive matches F.cross_entropy at pos_weight = 1 and works for 0 / 0.1
+
+    pts = torch.randn(16, 8, requires_grad = True)
+    dist = torch.cdist(pts, pts)
+    loss_mt = multi_temp_infonce_loss(dist, temps = (2.0, 10.0), weights = (0.16, 0.75), pos_weight = infonce_pos_weight)
+    loss_mt.backward()
+    assert torch.isfinite(loss_mt) and pts.grad.norm().item() > 0.
+
+    if infonce_pos_weight == 1.:
+        ref = 0.5 * (
+            torch.nn.functional.cross_entropy(-dist.detach() / 2.0, torch.arange(16)) +
+            torch.nn.functional.cross_entropy((-dist.detach() / 2.0).T, torch.arange(16))
+        )
+        got = multi_temp_infonce_loss(dist.detach(), temps = (2.0,), weights = (1.0,), pos_weight = 1.0)
+        assert torch.allclose(got, ref, atol = 1e-5)
+
+    # guards: metric distance required for triangle inequality, and pos_weight == 0 requires step_ceiling_aux_loss = True
+
+    with pytest.raises(AssertionError, match = 'triangle inequality'):
+        ContrastiveLearning(step_ceiling_aux_loss = True)
+
+    with pytest.raises(AssertionError, match = 'triangle inequality'):
+        SigmoidContrastiveLearning(step_ceiling_aux_loss = True)
+
+    with pytest.raises(AssertionError, match = 'geodesic'):
+        ContrastiveLearning(use_hyperbolic = True, hyperbolic_energy = 'minkowski', step_ceiling_aux_loss = True)
+
+    with pytest.raises(AssertionError):
+        ContrastiveLearning(use_hyperbolic = True, step_ceiling_aux_loss = False, infonce_pos_weight = 0.)
+
+    # valid metric distances: hyperbolic geodesic & Euclidean (L2 / chord)
+
+    for euc_l2 in (False, True):
+        cl_euc = ContrastiveLearning(use_euclidean = True, l2norm_embed = euc_l2, step_ceiling_aux_loss = True)
+        assert torch.isfinite(cl_euc(torch.randn(8, 8), torch.randn(8, 8), step_cost = 0.5))
+
+    cl = ContrastiveLearning(
+        use_hyperbolic = True,
+        hyperbolic_curvature = 0.5,
+        step_ceiling_aux_loss = True,
+        infonce_pos_weight = infonce_pos_weight,
+        multi_temps = multi_temps,
+        multi_temp_weights = (0.16, 0.75) if exists(multi_temps) else None
+    )
+
+    # drop-in (embeds1, embeds2) as 1-step transitions
+
+    a1 = torch.randn(12, 8, requires_grad = True)
+    a2 = (a1.detach() + 0.6 * torch.randn(12, 8)).requires_grad_(True)
+    loss_dropin = cl(a1, a2, step_cost = 0.25)
+    loss_dropin.backward()
+    assert torch.isfinite(loss_dropin) and a1.grad.norm().item() > 0. and a2.grad.norm().item() > 0.
+
+    # separate contrastive batch + explicit 1-step transitions
+
+    u1, u2 = torch.randn(12, 8, requires_grad = True), torch.randn(12, 8, requires_grad = True)
+    t1 = torch.randn(16, 8, requires_grad = True)
+    t2 = (t1.detach() + 0.6 * torch.randn(16, 8)).requires_grad_(True)
+    loss_sep = cl(u1, u2, step_embeds1 = t1, step_embeds2 = t2, step_cost = 0.25)
+    loss_sep.backward()
+    assert torch.isfinite(loss_sep) and u1.grad.norm().item() > 0. and t1.grad.norm().item() > 0.
+    assert cl(u1.detach(), u2.detach(), return_contrastive_score = True).shape == (12,)
+
+    # SigmoidContrastiveLearning also supports step_ceiling_aux_loss
+
+    scl = SigmoidContrastiveLearning(use_hyperbolic = True, step_ceiling_aux_loss = True)
+    s1, s2 = torch.randn(8, 8, requires_grad = True), torch.randn(8, 8, requires_grad = True)
+    loss_scl = scl(s1, s2, step_cost = 0.25)
+    loss_scl.backward()
+    assert torch.isfinite(loss_scl) and s1.grad.norm().item() > 0.
+
+
+@param('cfg', (
+    dict(l2norm_embed = False, use_euclidean = False, use_hyperbolic = False),
+    dict(l2norm_embed = False, use_euclidean = True, use_hyperbolic = False),
+    dict(l2norm_embed = False, use_euclidean = False, use_hyperbolic = True, hyperbolic_energy = 'geodesic'),
+    dict(l2norm_embed = False, use_euclidean = False, use_hyperbolic = True, hyperbolic_energy = 'minkowski'),
+))
+def test_goal_anchored_bellman_step_ceiling(cfg):
+    from contrastive_rl_pytorch import (
+        ContrastiveLearning,
+        ContrastiveRLTrainer,
+        bellman_step_ceiling_loss
+    )
+
+    # bellman_step_ceiling_loss broadcasts 1D edge costs over (E, G) and (K, E, G)
+
+    d_cur = torch.randn(4, 10, 6, requires_grad = True)
+    d_nxt = torch.randn(4, 10, 6, requires_grad = True)
+    cost = torch.full((10,), 0.25)
+    l_b = bellman_step_ceiling_loss(d_cur, d_nxt, step_cost = cost)
+    l_b.backward()
+    assert torch.isfinite(l_b) and d_cur.grad.norm().item() > 0. and d_nxt.grad.norm().item() > 0.
+
+    # guards: invalid mode, and pos_weight == 0 without goal_anchored on dot-product
+
+    with pytest.raises(AssertionError, match = 'step_ceiling_mode'):
+        ContrastiveLearning(use_hyperbolic = True, step_ceiling_aux_loss = True, step_ceiling_mode = 'invalid')
+
+    with pytest.raises(AssertionError, match = 'goal_anchored'):
+        ContrastiveLearning(
+            l2norm_embed = False,
+            step_ceiling_aux_loss = True,
+            step_ceiling_mode = 'bellman',
+            infonce_pos_weight = 0.
+        )
+
+    # goal-anchored asymmetric critic satisfies s(g, g) == 0 identically for every energy
+
+    cl = ContrastiveLearning(
+        step_ceiling_aux_loss = True,
+        step_ceiling_mode = 'bellman',
+        goal_anchored = True,
+        infonce_pos_weight = 0.,
+        multi_temps = (2.0, 10.0),
+        multi_temp_weights = (0.16, 0.75),
+        **cfg
+    )
+
+    phi_s = torch.randn(12, 8, requires_grad = True)
+    phi_g = torch.randn(12, 8, requires_grad = True)
+    psi_g = torch.randn(12, 8, requires_grad = True)
+
+    self_scores = cl(phi_g.detach(), psi_g.detach(), return_contrastive_score = True, goal_anchor_embeds = phi_g.detach())
+    assert torch.allclose(self_scores, torch.zeros_like(self_scores), atol = 1e-5)
+
+    # exact formula check for bilinear: sim(s, g) = (phi(s) - phi(g))^T psi(g)
+
+    if not cfg['use_euclidean'] and not cfg['use_hyperbolic']:
+        pair_scores = cl(phi_s.detach(), psi_g.detach(), return_contrastive_score = True, goal_anchor_embeds = phi_g.detach())
+        expected = ((phi_s.detach() - phi_g.detach()) * psi_g.detach()).sum(dim = -1) * cl.scale
+        assert torch.allclose(pair_scores, expected, atol = 1e-5)
+
+    # forward + backward with separate 1-step transitions and variable edge costs
+
+    t_u = torch.randn(16, 8, requires_grad = True)
+    t_v = torch.randn(16, 8, requires_grad = True)
+    loss = cl(
+        phi_s,
+        psi_g,
+        goal_anchor_embeds = phi_g,
+        step_embeds1 = t_u,
+        step_embeds2 = t_v,
+        step_cost = torch.full((16,), 0.25)
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert all(t.grad.norm().item() > 0. for t in (phi_s, phi_g, psi_g, t_u, t_v))
+
+    # end-to-end ContrastiveRLTrainer with asymmetric encoders
+
+    enc_s = nn.Sequential(nn.Linear(6, 16), nn.SiLU(), nn.Linear(16, 8))
+    enc_g = nn.Sequential(nn.Linear(6, 16), nn.SiLU(), nn.Linear(16, 8))
+    trainer = ContrastiveRLTrainer(
+        enc_s,
+        future_encoder = enc_g,
+        batch_size = 8,
+        repetition_factor = 1,
+        cpu = True,
+        contrastive_learn = cl
+    )
+    trajs = torch.randn(16, 10, 6)
+    loss_val = trainer(trajs, 2, pbar = False)
+    assert torch.isfinite(torch.tensor(loss_val))
+
+

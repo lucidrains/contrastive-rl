@@ -157,6 +157,33 @@ $ uv run train_maze_h_bisect.py --layout medium --compare
 
 `SigmoidContrastiveLearning(time_weight = ..., sep_weight = ...)` adds ChronoSRL's `L_time` and `L_sep` to the sigmoid critic. Set `goal_discount` separately from `discount` to use a different horizon for goal sampling.
 
+## 1-step ceiling & goal-anchored Bellman CRL (`step_ceiling_aux_loss`)
+
+`ContrastiveLearning(step_ceiling_aux_loss = True)` adds the 1-step ceiling from [Wang et al. (ICML 2023)](https://arxiv.org/abs/2304.01203). Use `infonce_pos_weight` (default `1.`) to downweight or zero out InfoNCE's positive pull (`0.` requires `step_ceiling_aux_loss = True`) while keeping single- or multi-temperature `logsumexp` uniformity.
+
+- `step_ceiling_mode = 'edge'` (default): caps $\text{ReLU}(d(s_t, s_{t+1}) - c_t)$ on metric distances (`use_hyperbolic` geodesic or `use_euclidean`).
+- `step_ceiling_mode = 'bellman'` + `goal_anchored = True`: subtracts each goal's self-energy $\tilde{d}(s, g) = d(s, g) - d(g, g)$ so $\tilde{d}(g, g) \equiv 0$, and caps directed 1-step drops $d(s_t, g) - d(s_{t+1}, g) \le c_t$ — works on asymmetric bilinear, Euclidean, and hyperbolic critics including 1-way paths.
+
+```python
+import torch
+from contrastive_rl_pytorch import ContrastiveLearning
+
+# directed asymmetric critic (bilinear, Euclidean, or hyperbolic)
+cl = ContrastiveLearning(
+    l2norm_embed = False,
+    step_ceiling_aux_loss = True,
+    step_ceiling_mode = 'bellman',
+    goal_anchored = True,
+    infonce_pos_weight = 0.,   # 0. drops InfoNCE positives completely
+    multi_temps = (2.0, 10.0),
+    multi_temp_weights = (0.16, 0.75)
+)
+
+phi_s, phi_g, psi_g = torch.randn(32, 8), torch.randn(32, 8), torch.randn(32, 8)
+step_u, step_v = torch.randn(32, 8), torch.randn(32, 8)
+loss = cl(phi_s, psi_g, goal_anchor_embeds = phi_g, step_embeds1 = step_u, step_embeds2 = step_v, step_cost = 0.25)
+```
+
 ## safe contrastive rl
 
 Following [Li et al.](https://arxiv.org/abs/2608.26571), attach a survival predictor $Z_\psi$ trained from Gymnasium's `info['success']` / `info['is_success']` or `truncated` (`survived_from_gym`), adding $-\log(p_{\text{surv}} + \epsilon)$ to the goal distance during policy extraction. Set `mass_weighted_infonce = True` for optional survival-mass weighting of InfoNCE rows.
@@ -290,6 +317,22 @@ $ uv run train_asimov_apartment.py eval_push_stress
 
 # moving NPC inhabitants (dog, cat, human, toddler) with 4-head Safe-CRL + 360-cam C4 yield gate
 $ uv run train_asimov_apartment.py --inhabitants
+```
+
+### asimov-1 3-story house navigation
+
+25-DOF Asimov-1 navigating a 3-story, 12-room house connected by `10°` switchback ramps (`up to 46 m` routes, strict fail-on-first-collision). Stacks a SuperMimic `±14°` ramp skill, a residual PPO anti-freeze local skill, and a continuous 3D Goal-Anchored Bilinear CRL critic (`K = 16, R^6`) trained with `step_ceiling_mode = 'bellman'`, `goal_anchored = True`, and `infonce_pos_weight = 0.`: **`22/24` (`91.7%`, `0%` falls, `9/10` 2-story, `0.844` SPL, `ρ = 0.994`)**.
+
+<a href="./assets/asimov_multistory.mp4"><img src="./assets/asimov_multistory.webp" width="720px"></img></a>
+
+<img src="./assets/asimov_multistory_geodesic_distance_map.png" width="640px"></img>
+
+<img src="./assets/asimov_multistory_trajectories.png" width="640px"></img>
+
+```shell
+$ uv run train_asimov_multistory.py train_ramp_skill
+$ uv run train_asimov_multistory.py train_local_skill
+$ uv run train_asimov_multistory.py train_hier_crl
 ```
 
 ### real2sim2real via phone-slam

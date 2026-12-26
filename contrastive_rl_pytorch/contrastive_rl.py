@@ -325,6 +325,73 @@ def calc_temporal_distance_loss(
 
     return loss
 
+def _resolve_temps_and_weights(temps, weights):
+    assert len(temps) >= 1 and all(t > 0. for t in temps)
+    weights = default(weights, tuple(1. / len(temps) for _ in temps))
+    assert len(weights) == len(temps)
+    return weights
+
+# 1-step metric & directed Bellman ceiling auxiliary losses (Wang et al., ICML 2023, arXiv:2304.01203)
+
+STEP_CEILING_MODES = ('edge', 'bellman')
+
+def step_ceiling_loss(
+    dist: Tensor,
+    step_cost: float | Tensor = 1.,
+    *,
+    quad_weight = 500.,
+    lin_weight = 10.
+) -> Tensor:
+    assert quad_weight >= 0. and lin_weight >= 0.
+    viol = F.relu(dist - step_cost)
+    return quad_weight * viol.square().mean() + lin_weight * viol.mean()
+
+def bellman_step_ceiling_loss(
+    dist_cur: Tensor,
+    dist_next: Tensor,
+    step_cost: float | Tensor = 1.,
+    *,
+    quad_weight = 500.,
+    lin_weight = 10.
+) -> Tensor:
+    diff = dist_cur - dist_next
+    if is_tensor(step_cost) and step_cost.ndim == 1 and diff.ndim >= 2:
+        step_cost = step_cost.reshape(*([1] * (diff.ndim - 2)), -1, 1)
+    return step_ceiling_loss(diff, step_cost = step_cost, quad_weight = quad_weight, lin_weight = lin_weight)
+
+def multi_temp_infonce_loss(
+    dist: Tensor,
+    temps: tuple[float, ...] = (1.5, 8.0),
+    weights: tuple[float, ...] | None = None,
+    *,
+    pos_weight: float = 1.,
+    symmetric = True,
+    exclude_diag = False
+) -> Tensor:
+    assert dist.ndim == 2 and dist.shape[0] == dist.shape[1]
+    assert pos_weight >= 0., 'pos_weight must be non-negative'
+    assert not (exclude_diag and pos_weight > 0.), 'exclude_diag requires pos_weight == 0'
+    weights = _resolve_temps_and_weights(temps, weights)
+
+    mask = torch.eye(dist.shape[0], dtype = torch.bool, device = dist.device) if exclude_diag else None
+    total = dist.new_zeros(())
+
+    for temp, weight in zip(temps, weights):
+        logits = -dist / temp
+
+        if exists(mask):
+            logits = logits.masked_fill(mask, float('-inf'))
+
+        lse = logits.logsumexp(dim = -1).mean()
+
+        if symmetric:
+            lse = 0.5 * (lse + rearrange(logits, 'i j -> j i').logsumexp(dim = -1).mean())
+
+        loss = lse - pos_weight * logits.diagonal().mean() if pos_weight > 0. else lse
+        total = total + weight * loss
+
+    return total
+
 # sample random state
 
 def sample_random_state(
@@ -482,7 +549,13 @@ class BaseContrastiveLearning(Module):
         time_weight = 0.,
         sep_weight = 0.,
         goal_eps = 0.25,
-        temporal_distance_type: str | None = None
+        temporal_distance_type: str | None = None,
+        step_ceiling_aux_loss = False,
+        step_ceiling_mode = 'edge',
+        step_ceiling_aux_loss_weight = 1.,
+        step_ceiling_quad_weight = 500.,
+        step_ceiling_lin_weight = 10.,
+        goal_anchored = False
     ):
         super().__init__()
 
@@ -495,7 +568,14 @@ class BaseContrastiveLearning(Module):
             use_hyperbolic = use_hyperbolic
         )
 
+        is_edge_ceiling = step_ceiling_aux_loss and step_ceiling_mode == 'edge'
+
         assert time_weight >= 0. and sep_weight >= 0., 'temporal weights must be non-negative'
+        assert step_ceiling_mode in STEP_CEILING_MODES, f'unknown step_ceiling_mode {step_ceiling_mode!r}, expected one of {STEP_CEILING_MODES}'
+        assert step_ceiling_aux_loss_weight >= 0., 'step_ceiling_aux_loss_weight must be non-negative'
+        assert step_ceiling_quad_weight >= 0. and step_ceiling_lin_weight >= 0., 'step ceiling weights must be non-negative'
+        assert not (is_edge_ceiling and not (use_hyperbolic or use_euclidean)), 'step_ceiling_aux_loss with step_ceiling_mode = "edge" requires a metric distance satisfying the triangle inequality (set use_hyperbolic = True or use_euclidean = True), or set step_ceiling_mode = "bellman" for asymmetric / dot-product critics'
+        assert not (is_edge_ceiling and use_hyperbolic and hyperbolic_energy != 'geodesic'), f'step_ceiling_aux_loss with step_ceiling_mode = "edge" requires hyperbolic_energy = "geodesic" to satisfy the triangle inequality, got {hyperbolic_energy!r}; use step_ceiling_mode = "bellman" otherwise'
         assert goal_eps >= 0., 'goal_eps must be non-negative'
         assert not (use_hyperbolic and use_euclidean), 'choose either use_hyperbolic or use_euclidean, not both'
         assert not (use_hyperbolic and l2norm_embed), 'hyperbolic geometry cannot be combined with l2norm_embed'
@@ -519,6 +599,12 @@ class BaseContrastiveLearning(Module):
         self.goal_eps = goal_eps
         self.temporal_distance_type = temporal_distance_type
         self.accepts_temporal_targets = has_temporal
+        self.step_ceiling_aux_loss = step_ceiling_aux_loss
+        self.step_ceiling_mode = step_ceiling_mode
+        self.step_ceiling_aux_loss_weight = step_ceiling_aux_loss_weight
+        self.step_ceiling_quad_weight = step_ceiling_quad_weight
+        self.step_ceiling_lin_weight = step_ceiling_lin_weight
+        self.goal_anchored = goal_anchored
 
         self.phi_hyp = self.psi_hyp = None
 
@@ -545,28 +631,33 @@ class BaseContrastiveLearning(Module):
     def lorentz(self):
         return self.lorentz_isometry
 
-    def prepare_embeddings(self, embeds1, embeds2):
+    def prepare_state(self, embeds):
         if self.use_hyperbolic:
-            if exists(self.phi_hyp):
-                h1, h2 = self.phi_hyp(embeds1), self.psi_hyp(embeds2)
-            else:
-                expmap = partial(hyperboloid_expmap_0, curvature = self.hyperbolic_curvature)
-                h1, h2 = expmap(embeds1), expmap(embeds2)
+            return self.phi_hyp(embeds) if exists(self.phi_hyp) else hyperboloid_expmap_0(embeds, curvature = self.hyperbolic_curvature)
+
+        return l2norm(embeds) if self.l2norm_embed else embeds
+
+    def prepare_goal(self, embeds):
+        if self.use_hyperbolic:
+            h = self.psi_hyp(embeds) if exists(self.psi_hyp) else hyperboloid_expmap_0(embeds, curvature = self.hyperbolic_curvature)
 
             if self.has_lorentz:
-                assert h2.shape[-1] == self.lorentz_isometry.dim + 1, f'lorentz dim {self.lorentz_isometry.dim} must match spatial embed dim {h2.shape[-1] - 1}'
-                h2 = self.lorentz_isometry(h2, curvature = self.hyperbolic_curvature)
+                assert h.shape[-1] == self.lorentz_isometry.dim + 1, f'lorentz dim {self.lorentz_isometry.dim} must match spatial embed dim {h.shape[-1] - 1}'
+                h = self.lorentz_isometry(h, curvature = self.hyperbolic_curvature)
 
-            return h1, h2
+            return h
 
         if self.l2norm_embed:
-            embeds1, embeds2 = map(l2norm, (embeds1, embeds2))
+            embeds = l2norm(embeds)
 
         if self.has_rotation and not self.use_euclidean:
-            assert embeds2.shape[-1] == self.rotation_param.shape[0], f'rotation dim {self.rotation_param.shape[0]} must match embed dim {embeds2.shape[-1]}'
-            embeds2 = einsum(self.rotation, embeds2, 'i j, ... j -> ... i')  # rotate goal
+            assert embeds.shape[-1] == self.rotation_param.shape[0], f'rotation dim {self.rotation_param.shape[0]} must match embed dim {embeds.shape[-1]}'
+            embeds = einsum(self.rotation, embeds, 'i j, ... j -> ... i')  # rotate goal
 
-        return embeds1, embeds2
+        return embeds
+
+    def prepare_embeddings(self, embeds1, embeds2):
+        return self.prepare_state(embeds1), self.prepare_goal(embeds2)
 
     def calc_distance(self, embeds1, embeds2, *, distance_type: str | None = None, all_pairs = False):
         distance_type = resolve_distance_type(
@@ -584,8 +675,8 @@ class BaseContrastiveLearning(Module):
             all_pairs = all_pairs
         )
 
-    def calc_similarity(self, embeds1, embeds2, *, all_pairs = True):
-        return calc_similarity(
+    def calc_similarity(self, embeds1, embeds2, *, all_pairs = True, goal_anchor_embeds = None):
+        sim = calc_similarity(
             embeds1,
             embeds2,
             use_euclidean = self.use_euclidean,
@@ -594,6 +685,21 @@ class BaseContrastiveLearning(Module):
             hyperbolic_energy = self.hyperbolic_energy,
             all_pairs = all_pairs
         )
+
+        if self.goal_anchored:
+            anchor_ref = default(goal_anchor_embeds, embeds2)
+            self_sim = calc_similarity(
+                anchor_ref,
+                embeds2,
+                use_euclidean = self.use_euclidean,
+                use_hyperbolic = self.use_hyperbolic,
+                hyperbolic_curvature = self.hyperbolic_curvature,
+                hyperbolic_energy = self.hyperbolic_energy,
+                all_pairs = False
+            )
+            sim = sim - (rearrange(self_sim, '... j -> ... 1 j') if all_pairs else self_sim)
+
+        return sim
 
     def calc_temporal_loss(self, embeds1, embeds2, delta_times, raw_discount, goal_states):
         if not self.accepts_temporal_targets:
@@ -620,6 +726,56 @@ class BaseContrastiveLearning(Module):
             max_distance = max_distance
         )
 
+    def calc_step_ceiling_loss(
+        self,
+        embeds1,
+        embeds2,
+        step_embeds1 = None,
+        step_embeds2 = None,
+        step_cost: float | Tensor = 1.,
+        bellman_goals = None
+    ):
+        if not self.step_ceiling_aux_loss or self.step_ceiling_aux_loss_weight <= 0.:
+            return embeds1.new_zeros(())
+
+        assert exists(step_embeds1) == exists(step_embeds2), 'step_embeds1 and step_embeds2 must both be provided or both be None'
+
+        if self.step_ceiling_mode == 'bellman':
+            h_u = self.prepare_state(step_embeds1) if exists(step_embeds1) else embeds1
+            h_v = self.prepare_state(step_embeds2) if exists(step_embeds2) else embeds2
+            h_g = self.prepare_goal(bellman_goals) if exists(bellman_goals) else embeds2
+            sim_kwargs = dict(
+                use_euclidean = self.use_euclidean,
+                use_hyperbolic = self.use_hyperbolic,
+                hyperbolic_curvature = self.hyperbolic_curvature,
+                hyperbolic_energy = self.hyperbolic_energy,
+                all_pairs = True
+            )
+            d_cur = -calc_similarity(h_u, h_g, **sim_kwargs)
+            d_nxt = -calc_similarity(h_v, h_g, **sim_kwargs)
+
+            return self.step_ceiling_aux_loss_weight * bellman_step_ceiling_loss(
+                d_cur,
+                d_nxt,
+                step_cost = step_cost,
+                quad_weight = self.step_ceiling_quad_weight,
+                lin_weight = self.step_ceiling_lin_weight
+            )
+
+        if exists(step_embeds1):
+            h1, h2 = self.prepare_embeddings(step_embeds1, step_embeds2)
+        else:
+            h1, h2 = embeds1, embeds2
+
+        dist = self.calc_distance(h1, h2, all_pairs = False)
+
+        return self.step_ceiling_aux_loss_weight * step_ceiling_loss(
+            dist,
+            step_cost = step_cost,
+            quad_weight = self.step_ceiling_quad_weight,
+            lin_weight = self.step_ceiling_lin_weight
+        )
+
 class ContrastiveLearning(BaseContrastiveLearning):
     def __init__(
         self,
@@ -628,6 +784,9 @@ class ContrastiveLearning(BaseContrastiveLearning):
         symmetric = True,
         lse_reg_weight = 0.,
         scale: float | None = None,
+        infonce_pos_weight: float = 1.,
+        multi_temps: tuple[float, ...] | None = None,
+        multi_temp_weights: tuple[float, ...] | None = None,
         **kwargs
     ):
         use_hyperbolic = kwargs.get('use_hyperbolic', False)
@@ -638,16 +797,27 @@ class ContrastiveLearning(BaseContrastiveLearning):
 
         has_lse_reg = lse_reg_weight > 0.
 
+        is_zero_diag_metric = (self.use_hyperbolic and self.hyperbolic_energy == 'geodesic') or self.use_euclidean
+
         assert learned_temp or scale > 0.
         assert lse_reg_weight >= 0.
         assert not (symmetric and has_lse_reg and not self.use_hyperbolic), 'lse_reg_weight requires symmetric = False'
         assert not (l2norm_embed and has_lse_reg), 'lse_reg_weight cannot be enabled with l2norm_embed'
+        assert infonce_pos_weight >= 0., 'infonce_pos_weight must be non-negative'
+        assert not (infonce_pos_weight == 0. and not self.step_ceiling_aux_loss), 'infonce_pos_weight == 0 requires step_ceiling_aux_loss = True'
+        assert not (infonce_pos_weight == 0. and not is_zero_diag_metric and not self.goal_anchored), 'infonce_pos_weight == 0 with non-metric / dot-product energy requires goal_anchored = True to prevent gauge drift'
+
+        if exists(multi_temps):
+            _resolve_temps_and_weights(multi_temps, multi_temp_weights)
 
         self.symmetric = symmetric
         self.has_lse_reg = has_lse_reg
         self.lse_reg_weight = lse_reg_weight
         self.scale_value = scale
         self.learned_log_temp = Parameter(tensor(1.)) if learned_temp else None
+        self.infonce_pos_weight = infonce_pos_weight
+        self.multi_temps = multi_temps
+        self.multi_temp_weights = multi_temp_weights
 
     @property
     def scale(self):
@@ -661,33 +831,57 @@ class ContrastiveLearning(BaseContrastiveLearning):
         delta_times = None,
         raw_discount = None,
         goal_states = None,
-        survival_mass = None
+        survival_mass = None,
+        step_embeds1 = None,
+        step_embeds2 = None,
+        step_cost: float | Tensor = 1.,
+        goal_anchor_embeds = None,
+        bellman_goals = None
     ):
         embeds1, embeds2 = self.prepare_embeddings(embeds1, embeds2)
-
-        sim = self.calc_similarity(embeds1, embeds2, all_pairs = not return_contrastive_score) * self.scale
+        anchor_h = self.prepare_state(goal_anchor_embeds) if exists(goal_anchor_embeds) else None
 
         if return_contrastive_score:
-            return sim
+            return self.calc_similarity(embeds1, embeds2, all_pairs = False, goal_anchor_embeds = anchor_h) * self.scale
 
-        # labels, which is 1 across diagonal
+        if exists(self.multi_temps):
+            dist_mat = (
+                -self.calc_similarity(embeds1, embeds2, all_pairs = True, goal_anchor_embeds = anchor_h)
+                if (self.goal_anchored or self.use_hyperbolic or self.use_euclidean)
+                else self.calc_distance(embeds1, embeds2, all_pairs = True)
+            )
+            loss = multi_temp_infonce_loss(
+                dist_mat,
+                temps = self.multi_temps,
+                weights = self.multi_temp_weights,
+                pos_weight = self.infonce_pos_weight,
+                symmetric = self.symmetric
+            )
+        else:
+            sim = self.calc_similarity(embeds1, embeds2, all_pairs = True, goal_anchor_embeds = anchor_h) * self.scale
+            mass = squeeze_last_if_singleton(survival_mass).to(sim.dtype) if exists(survival_mass) else None
 
-        labels = arange_from_tensor_dim(embeds1, dim = 0)
-        mass = squeeze_last_if_singleton(survival_mass).to(sim.dtype) if exists(survival_mass) else None
+            def nce(logits):
+                lse = logits.logsumexp(dim = -1)
+                row = lse - self.infonce_pos_weight * logits.diagonal() if self.infonce_pos_weight > 0. else lse
+                return (row * mass).mean() if exists(mass) else row.mean()
 
-        def ce(logits):
-            if not exists(mass):
-                return F.cross_entropy(logits, labels)
+            loss = nce(sim)
 
-            return (F.cross_entropy(logits, labels, reduction = 'none') * mass).mean()
+            if self.symmetric:
+                loss = (loss + nce(rearrange(sim[:, :sim.shape[0]], 'i j -> j i'))) * 0.5
 
-        loss = ce(sim)
+            if self.has_lse_reg:
+                loss = loss + self.lse_reg_weight * sim.logsumexp(dim = -1).square().mean()
 
-        if self.symmetric:
-            loss = (loss + ce(rearrange(sim[:, :labels.shape[0]], 'i j -> j i'))) * 0.5
-
-        if self.has_lse_reg:
-            loss = loss + self.lse_reg_weight * sim.logsumexp(dim = -1).square().mean()
+        loss = loss + self.calc_step_ceiling_loss(
+            embeds1,
+            embeds2,
+            step_embeds1,
+            step_embeds2,
+            step_cost = step_cost,
+            bellman_goals = bellman_goals
+        )
 
         return loss + self.calc_temporal_loss(embeds1, embeds2, delta_times, raw_discount, goal_states)
 
@@ -716,11 +910,17 @@ class SigmoidContrastiveLearning(BaseContrastiveLearning):
         delta_times = None,
         raw_discount = None,
         goal_states = None,
-        survival_mass = None
+        survival_mass = None,
+        step_embeds1 = None,
+        step_embeds2 = None,
+        step_cost: float | Tensor = 1.,
+        goal_anchor_embeds = None,
+        bellman_goals = None
     ):
         embeds1, embeds2 = self.prepare_embeddings(embeds1, embeds2)
+        anchor_h = self.prepare_state(goal_anchor_embeds) if exists(goal_anchor_embeds) else None
 
-        sim = self.calc_similarity(embeds1, embeds2, all_pairs = not return_contrastive_score) * self.scale + self.bias
+        sim = self.calc_similarity(embeds1, embeds2, all_pairs = not return_contrastive_score, goal_anchor_embeds = anchor_h) * self.scale + self.bias
 
         if return_contrastive_score:
             return sim
@@ -732,7 +932,16 @@ class SigmoidContrastiveLearning(BaseContrastiveLearning):
         if exists(survival_mass):
             per_row = per_row * squeeze_last_if_singleton(survival_mass).to(sim.dtype)
 
-        return per_row.mean() + self.calc_temporal_loss(embeds1, embeds2, delta_times, raw_discount, goal_states)
+        loss = per_row.mean() + self.calc_step_ceiling_loss(
+            embeds1,
+            embeds2,
+            step_embeds1,
+            step_embeds2,
+            step_cost = step_cost,
+            bellman_goals = bellman_goals
+        )
+
+        return loss + self.calc_temporal_loss(embeds1, embeds2, delta_times, raw_discount, goal_states)
 
 # compatibility alias - temporal regularization lives on the sigmoid critic
 
@@ -801,10 +1010,15 @@ class ContrastiveWrapper(Module):
         extra_negatives = None,# (b d)
         survival_mass = None,  # (b)
         survival_target = None,# (b)
-        survival_weight = None # (b)
+        survival_weight = None,# (b)
+        step_past = None,      # (e d)
+        step_next = None,      # (e d)
+        step_cost: float | Tensor = 1.
     ):
         if exists(extra_negatives):
             future = safe_cat((future, extra_negatives), dim = 0)
+
+        has_past_cond = exists(past_action) or exists(discount)
 
         if exists(past_action):
             if past_action.ndim > 2:
@@ -834,17 +1048,35 @@ class ContrastiveWrapper(Module):
             if exists(self.survival_encoder) and exists(survival_target) else 0.
         )
 
+        is_base_cl = isinstance(self.contrastive_learn, BaseContrastiveLearning)
+
+        goal_anchor_embeds = None
+        if is_base_cl and self.contrastive_learn.goal_anchored and not has_past_cond:
+            goal_anchor_embeds = encoded_future if self.encode is self.encode_future else self.encode(future)
+
+        step_embeds1 = step_embeds2 = None
+        if exists(step_past):
+            assert exists(step_next), 'step_past and step_next must both be provided'
+            step_embeds1 = self.encode(step_past)
+            use_state_next = is_base_cl and self.contrastive_learn.step_ceiling_mode == 'bellman'
+            step_embeds2 = self.encode(step_next) if use_state_next else self.encode_future(step_next)
+
         if is_distributed():
             encoded_past, _ = self.all_gather(encoded_past)
             encoded_future, _ = self.all_gather(encoded_future)
+            if exists(goal_anchor_embeds):
+                goal_anchor_embeds, _ = self.all_gather(goal_anchor_embeds)
             if exists(survival_mass):
                 survival_mass, _ = self.all_gather(survival_mass)
 
-        has_temporal_targets = (
-            isinstance(self.contrastive_learn, BaseContrastiveLearning)
-            and self.contrastive_learn.accepts_temporal_targets
-        )
+        has_temporal_targets = is_base_cl and self.contrastive_learn.accepts_temporal_targets
         cl_kwargs = dict(survival_mass = survival_mass) if exists(survival_mass) else dict()
+
+        if exists(goal_anchor_embeds):
+            cl_kwargs['goal_anchor_embeds'] = goal_anchor_embeds
+
+        if exists(step_embeds1):
+            cl_kwargs.update(step_embeds1 = step_embeds1, step_embeds2 = step_embeds2, step_cost = step_cost)
 
         if has_temporal_targets:
             cl_kwargs.update(
@@ -1400,6 +1632,19 @@ class ContrastiveRLTrainer(Module):
 
             discount_cond = self.discount_transform(discount) if self.discount_condition else None
 
+            cl = self.unwrapped_contrast_wrapper.contrastive_learn
+            use_step_ceiling = (
+                isinstance(cl, BaseContrastiveLearning)
+                and cl.step_ceiling_aux_loss
+                and not exists(past_action)
+                and not exists(discount_cond)
+            )
+            step_past = step_next = None
+            if use_step_ceiling:
+                next_obs = rearrange(trajs[batch_arange, past_times + 1], 'b 1 ... -> b ...')
+                step_past = past_obs
+                step_next = self.state_to_critic_state_fn(next_obs) if cl.step_ceiling_mode == 'bellman' else self.state_to_goal_fn(next_obs)
+
             loss = self.contrast_wrapper(
                 past_obs,
                 future_obs,
@@ -1409,7 +1654,9 @@ class ContrastiveRLTrainer(Module):
                 raw_discount = discount,
                 survival_mass = survival_mass,
                 survival_target = survival_target,
-                survival_weight = survival_weight
+                survival_weight = survival_weight,
+                step_past = step_past,
+                step_next = step_next
             )
 
             loss_item = loss.item()
