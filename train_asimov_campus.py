@@ -2024,8 +2024,15 @@ def eval_and_render(
 
 
 if __name__ == '__main__':
+    import asimov_campus_tasks as tasks
     Fire(dict(
         verify_campus = verify_campus,
         train_campus_crl = train_campus_crl,
         eval_and_render = eval_and_render,
+        train_stand_still_skill = tasks.train_stand_still_skill,
+        train_manip_skill = tasks.train_manip_skill,
+        train_option_crl = tasks.train_option_crl,
+        run_flat_crl_ablation = tasks.run_flat_crl_ablation,
+        eval_campus_tasks = tasks.eval_campus_tasks,
+        run_campus_tasks = tasks.run_all,
     ))

@@ -350,6 +350,25 @@ $ uv run train_asimov_campus.py verify_campus
 $ uv run train_asimov_campus.py train_campus_crl
 ```
 
+### asimov-1 campus navigation + tabletop manipulation
+
+Extends the 4-building, 3-story campus to the 27-DOF Asimov-1 with parallel-jaw grippers and 36 room tables randomly hosting either `pick_block` (single-arm grasp, lift, and carry of a `4.4 cm` block to a target zone) or `bimanual_press` (simultaneous two-hand depression and `0.3 s` hold of dual spring-loaded plungers). Lower-level skills factor legs (`LEG_NAV_STEP`, `LEG_FINE_ALIGN`, and freestanding double-support `LEG_STAND_STILL` — `100%` open-floor survival, `93.5%` both feet flat, `3.76 cm` median max foot height vs `14.77 cm` marching) from arms (`ARM_TUCK`, `ARM_READY`, `ARM_PICK_BLOCK`, `ARM_DUAL_PRESS` via 8-D Cartesian EE + 50 Hz 4×5 level-jaw DLS-IK).
+
+A reward-free factored `(Leg × Arm)` Contrastive RL critic (`ContrastiveWrapper` InfoNCE, $\gamma = 0.82$, $\varepsilon z$-greedy exploration on 528 real MuJoCo campus trajectories — zero rewards, zero `task_id`, zero hardcoded leg-arm pairing) composes all 12 pairs directly from physical state and tabletop observations (`NAV_STEP+TUCK` to clear narrow ramps, `FINE_ALIGN+READY` to dock, `STAND_STILL+{PICK_BLOCK, DUAL_PRESS}` at the table): **`100.0%`** leg and arm selection accuracy across all reached tables (`17/17`), **`87.5%`** (`7/8`) conditional `pick_block` (+27.5 pts over marching legs) and **`66.7%`** (`6/9`) conditional `bimanual_press`, **`54.2%`** (`13/24`) end-to-end completion (`70.8%` nav) — versus **`0.0%`** across all four ablations (Campus Flat CRL without lower manipulation skills, Isolated At-Table Flat CRL on the same `stand_still` legs, Blind-Table CRL, and Random `L×A`).
+
+<a href="./assets/asimov_campus_tasks.mp4"><img src="./assets/asimov_campus_tasks.webp" width="720px"></img></a>
+
+<img src="./assets/asimov_campus_tasks_ablation.png" width="720px"></img>
+
+```shell
+$ uv run asimov_campus_tasks.py train_stand_still_skill
+$ uv run asimov_campus_tasks.py train_manip_skill --task_id 0 --stand_ckpt ""
+$ uv run asimov_campus_tasks.py train_manip_skill --task_id 1 --stand_ckpt ""
+$ uv run asimov_campus_tasks.py train_option_crl
+$ uv run asimov_campus_tasks.py run_flat_crl_ablation
+$ uv run asimov_campus_tasks.py eval_campus_tasks
+```
+
 ### real2sim2real via phone-slam
 
 For controllable navigation of a robot in your apartment/home: simulated handheld phone walkthrough (`48x64` RGB + IMU) -> streaming `TTTWrapper(SemanticVGGT)` ([VGGT](https://arxiv.org/abs/2503.11651) + [end-to-end TTT](https://arxiv.org/abs/2512.23675) via `vit-pytorch`) + `BEVLayoutNet` -> vectorized `slam_layout.json` -> pure-pixel `32x32` stereo `VisionSimba + GRU` policy trained strictly inside the scanned layout under `sim2real_dr` (no localizer, pose, or LiDAR) -> zero-shot transfer back to the unseen ground-truth apartment with unseen clutter.
